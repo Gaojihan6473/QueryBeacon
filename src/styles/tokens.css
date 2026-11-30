@@ -1,0 +1,93 @@
+:root {
+  --bg-canvas: #faf8f4;
+  --bg-elevated: #fdfcfa;
+  --bg-subtle: #f1ede6;
+  --bg-subtle-soft: rgba(241, 237, 230, 0.58);
+  --border-hairline: rgba(28, 25, 23, 0.08);
+  --border-float: rgba(28, 25, 23, 0.11);
+  --text-primary: #1c1917;
+  --text-secondary: #57534e;
+  --text-muted: #a8a29e;
+  --accent-beacon: #d97706;
+  --accent-beacon-glow: rgba(217, 119, 6, 0.24);
+  --accent-challenge: #c2410c;
+  --accent-save: #2f6f5e;
+  --chip-bg: #f3f1ec;
+  --chip-border: rgba(28, 25, 23, 0.08);
+  --escape-bg: rgba(28, 25, 23, 0.05);
+  --escape-bg-hover: rgba(28, 25, 23, 0.09);
+  --btn-send-bg: #1c1917;
+  --btn-send-bg-hover: #2d2926;
+  --btn-send-fg: #faf8f4;
+  --btn-secondary-border: rgba(28, 25, 23, 0.14);
+  --btn-secondary-border-hover: rgba(28, 25, 23, 0.24);
+  --btn-send-disabled-bg: #e7e4de;
+  --btn-send-disabled-fg: #a8a29e;
+  --shadow-float: 0 12px 26px -8px rgba(28, 25, 23, 0.16), 0 0 0 1px var(--border-hairline);
+  --shadow-bubble: 0 10px 22px -8px rgba(28, 25, 23, 0.20), 0 2px 6px -2px rgba(28, 25, 23, 0.08);
+  --shadow-bubble-drag: 0 14px 28px -8px rgba(28, 25, 23, 0.28), 0 4px 10px -2px rgba(28, 25, 23, 0.12);
+  --shadow-dock: -2px 3px 9px -2px rgba(28, 25, 23, 0.15);
+  --shadow-dock-lit: -2px 0 8px -1px rgba(217, 119, 6, 0.18), var(--shadow-dock);
+
+  /* 右侧停靠小块（A2-2 半环闸门 · 光纤贴缘） */
+  --dock-bg: #ece7de;
+  --dock-bg-lit: #f4efe6;
+  --dock-border-lit: rgba(217, 119, 6, 0.34);
+  --dock-logo-paper: #fdfcfa;
+  --dock-logo-ink: #1c1d21;
+  --dock-beam-muted: rgba(28, 25, 23, 0.16);
+  --dock-amber: #df840d;
+  --dock-amber-fold: #a85607;
+  --dock-orb: #d97706;
+  --dock-orb-glow: rgba(217, 119, 6, 0.24);
+  --dock-rail: rgba(217, 119, 6, 0.20);
+
+  --font-sans: "Inter", "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", monospace;
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #1a1b1e;
+  --bg-elevated: #212124;
+  --bg-subtle: #25272c;
+  --bg-subtle-soft: rgba(37, 39, 44, 0.62);
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --border-float: rgba(255, 255, 255, 0.13);
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --accent-beacon: #f59e0b;
+  --accent-beacon-glow: rgba(245, 158, 11, 0.28);
+  --accent-challenge: #ea580c;
+  --accent-save: #34d399;
+  --chip-bg: #2c2d32;
+  --chip-border: rgba(255, 255, 255, 0.08);
+  --escape-bg: rgba(255, 255, 255, 0.06);
+  --escape-bg-hover: rgba(255, 255, 255, 0.11);
+  --btn-send-bg: #f4f3ef;
+  --btn-send-bg-hover: #ffffff;
+  --btn-send-fg: #18181b;
+  --btn-secondary-border: rgba(255, 255, 255, 0.14);
+  --btn-secondary-border-hover: rgba(255, 255, 255, 0.24);
+  --btn-send-disabled-bg: #323338;
+  --btn-send-disabled-fg: #6e6e78;
+  --shadow-float: 0 12px 26px -8px rgba(0, 0, 0, 0.50), 0 0 0 1px var(--border-hairline);
+  --shadow-bubble: 0 10px 22px -8px rgba(0, 0, 0, 0.56), 0 2px 8px -2px rgba(0, 0, 0, 0.34);
+  --shadow-bubble-drag: 0 14px 28px -8px rgba(0, 0, 0, 0.72), 0 4px 12px -2px rgba(0, 0, 0, 0.44);
+  --shadow-dock: -3px 4px 12px -2px rgba(0, 0, 0, 0.54);
+  --shadow-dock-lit: -2px 0 9px -1px rgba(245, 158, 11, 0.22), var(--shadow-dock);
+
+  /* 右侧停靠小块（A2-2 半环闸门 · 光纤贴缘） */
+  --dock-bg: #232429;
+  --dock-bg-lit: #262522;
+  --dock-border-lit: rgba(245, 158, 11, 0.36);
+  --dock-logo-paper: #e8e5de;
+  --dock-logo-ink: #474a54;
+  --dock-beam-muted: rgba(255, 255, 255, 0.15);
+  --dock-amber: #ee9e1b;
+  --dock-amber-fold: #b86c08;
+  --dock-orb: #ee9e1b;
+  --dock-orb-glow: rgba(245, 158, 11, 0.26);
+  --dock-rail: rgba(245, 158, 11, 0.22);
+}

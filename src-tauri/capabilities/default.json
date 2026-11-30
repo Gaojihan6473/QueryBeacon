@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "QueryBeacon v0.1 minimal window and event capabilities",
+  "windows": ["beacon-edge", "beacon-capture", "beacon-review", "beacon-splash"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-size",
+    "core:event:default"
+  ]
+}

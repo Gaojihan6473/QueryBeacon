@@ -1,0 +1,160 @@
+export type ContextSource = "L1Selection" | "Stripped" | "PrivacyBlocked" | "None";
+
+export interface CaptureSessionContext {
+  source: ContextSource;
+  contextText: string | null;
+  selectionCharLen: number;
+  sourceApp: string;
+  sourceTitle: string;
+  sourceAnchor: string | null;
+  openLatencyMs: number;
+}
+
+export interface CaptureOpenedPayload {
+  context: CaptureSessionContext;
+  selectionPreviewSpace: number;
+}
+
+export type BeaconStatus =
+  | "queued"
+  | "processing"
+  | "ready"
+  | "expired"
+  | "failed"
+  | "escalated"
+  | "exported"
+  | "archived";
+
+export type PerspectiveKind = "mechanism" | "challenge" | "history" | "mvp";
+
+export interface PerspectiveModule {
+  kind: PerspectiveKind;
+  label: string;
+  content: string;
+}
+
+export interface ReviewCardItem {
+  id: number;
+  uuid: string;
+  rawInput: string;
+  userNote: string | null;
+  contextSource: string;
+  contextText: string | null;
+  sourceApp: string;
+  sourceTitle: string;
+  sourceAnchor: string | null;
+  createdAt: number;
+  analyzedAt: number | null;
+  reviewedAt: number | null;
+  restoredQuestion: string;
+  hookSentence: string;
+  coreInsights: string[];
+  modules: PerspectiveModule[];
+  topicTags: string[];
+  modelUsed: string;
+}
+
+export interface BeaconRecordItem {
+  id: number;
+  uuid: string;
+  status: BeaconStatus;
+  discardReason: DiscardReason | null;
+  rawInput: string;
+  userNote: string | null;
+  contextSource: string;
+  contextText: string | null;
+  sourceApp: string;
+  sourceTitle: string;
+  sourceAnchor: string | null;
+  createdAt: number;
+  analyzedAt: number | null;
+  reviewedAt: number | null;
+  restoredQuestion: string | null;
+  hookSentence: string | null;
+  coreInsights: string[];
+  modules: PerspectiveModule[];
+  topicTags: string[];
+  modelUsed: string | null;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export type EdgeVisualState = "idle" | "locked" | "revealed";
+
+export interface EdgeStatePayload {
+  visualState: EdgeVisualState;
+  readyCount: number;
+  estimatedMinutes: number;
+  capturePaused: boolean;
+}
+
+export interface TimeWindow {
+  start: string;
+  end: string;
+}
+
+export type ThemeMode = "system" | "light" | "dark";
+export type ExportMode = "single_file" | "weekly_append";
+
+export type RevealMode = "fixedWindow" | "afterCapture" | "immediate";
+
+export interface AppSettings {
+  theme: ThemeMode;
+  revealWindows: TimeWindow[];
+  alwaysReveal: boolean;
+  revealMode: RevealMode | null;
+  revealDelayHours: number;
+  llmBaseUrl: string;
+  llmModel: string;
+  exportDir: string;
+  exportMode: ExportMode;
+  escapeTargetUrl: string;
+  privacyBlacklistApps: string[];
+  privacyBlacklistTitles: string[];
+  capturePaused: boolean;
+  edgeAnchorYRatio: number;
+}
+
+export interface CaptureDragState {
+  dockedToEdge: boolean;
+}
+
+export interface ApiKeyStatus {
+  configured: boolean;
+  maskedTail: string | null;
+}
+
+export interface TelemetrySummary {
+  totalCaptured: number;
+  queuedCount: number;
+  readyCount: number;
+  expiredCount: number;
+  failedCount: number;
+  exportedCount: number;
+  archivedCount: number;
+  escalatedCount: number;
+  avgCaptureDurationMs: number;
+  p95OpenLatencyMs: number;
+  l1CaptureRatePct: number;
+  escapeRatePct: number;
+  escapeRateAlert: boolean;
+  contextDriftRatePct: number;
+  exportConversionRatePct: number;
+  totalTokens: number;
+}
+
+export type DiscardReason = "low_value" | "context_drift";
+export type ReviewTab = "review" | "records" | "telemetry" | "settings";
+
+export interface EscapeResult {
+  usedUrlParam: boolean;
+  targetUrl: string;
+}
+
+export interface ExportResult {
+  filePath: string;
+}

@@ -1,0 +1,364 @@
+import type { BeaconRecordItem, BeaconStatus } from "../../shared/types";
+
+export function formatContextTime(unixMs: number): string {
+  const dt = new Date(unixMs);
+  const now = new Date();
+  const isToday = dt.toDateString() === now.toDateString();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const isYesterday = dt.toDateString() === yesterday.toDateString();
+
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  if (isToday) return `今天 ${hh}:${mm}`;
+  if (isYesterday) return `昨天 ${hh}:${mm}`;
+  return `${dt.getMonth() + 1}月${dt.getDate()}日 ${hh}:${mm}`;
+}
+
+export function formatShortTime(unixMs: number): string {
+  const dt = new Date(unixMs);
+  const now = new Date();
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  if (dt.toDateString() === now.toDateString()) {
+    return `${hh}:${mm}`;
+  }
+  return `${dt.getMonth() + 1}/${dt.getDate()} ${hh}:${mm}`;
+}
+
+const SYMBOL_FLAG_LABELS: Record<string, string> = {
+  "?": "存疑标记 · ?",
+  "？": "存疑标记 · ?",
+  "!": "反直觉标记 · !",
+  "！": "反直觉标记 · !",
+  "~": "联想标记 · ~",
+  "～": "联想标记 · ~",
+};
+
+export function isSingleSymbolFlag(rawInput: string): boolean {
+  return rawInput.trim() in SYMBOL_FLAG_LABELS;
+}
+
+/** 零字插旗或单符号直觉标记的轻标识，用于详情页告知捕获方式 */
+export function getFlagBadgeLabel(
+  rawInput: string,
+  contextText?: string | null,
+): string | null {
+  const raw = rawInput.trim();
+  if (!raw) {
+    return contextText?.trim() ? "划词插旗" : null;
+  }
+  return SYMBOL_FLAG_LABELS[raw] ?? null;
+}
+
+/** 列表与详情的主标题：常规输入始终以用户原文为最高视觉重心；零字/单符号插旗回退至提炼切入点或选区预览 */
+export function getPrimaryQuestionTitle(
+  rawInput: string,
+  restoredQuestion?: string | null,
+  contextText?: string | null,
+): string {
+  const raw = rawInput.trim();
+  if (raw && !isSingleSymbolFlag(raw)) return raw;
+  const restored = restoredQuestion?.trim();
+  if (restored) return restored;
+  const ctx = contextText?.trim();
+  if (ctx) return ctx.length > 60 ? `${ctx.slice(0, 60)}…` : ctx;
+  return raw || "（空记录）";
+}
+
+/** 当 AI 提炼后的切入点与用户原文不同（且非零字/单符号插旗）时，作为次级“AI 理解”副标题展示 */
+export function getAiSubQuestion(
+  rawInput: string,
+  restoredQuestion?: string | null,
+): string | null {
+  const raw = rawInput.trim();
+  const restored = restoredQuestion?.trim();
+  if (!raw || isSingleSymbolFlag(raw) || !restored || raw === restored) return null;
+  return restored;
+}
+
+export function formatSourceName(sourceTitle: string, sourceApp: string): string {
+  const title = sourceTitle.trim();
+  const app = sourceApp.trim();
+  return title || app || "纯独立念头";
+}
+
+export interface StatusMeta {
+  label: string;
+  color: string;
+  bg: string;
+  hint: string;
+}
+
+export const STATUS_META: Record<BeaconStatus, StatusMeta> = {
+  queued: {
+    label: "等待整理",
+    color: "var(--accent-beacon)",
+    bg: "var(--accent-beacon-glow)",
+    hint: "已记下，正在排队等待后台整理",
+  },
+  processing: {
+    label: "整理中",
+    color: "var(--accent-beacon)",
+    bg: "var(--accent-beacon-glow)",
+    hint: "后台正在帮你梳理切入点和参考线索",
+  },
+  ready: {
+    label: "待批阅",
+    color: "var(--accent-beacon)",
+    bg: "var(--accent-beacon-glow)",
+    hint: "已整理好，等你决定存为笔记或忽略（暂时没想透可先留着，14 天后会自动归档）",
+  },
+  expired: {
+    label: "已自动归档",
+    color: "var(--text-muted)",
+    bg: "var(--bg-subtle)",
+    hint: "超过 14 天未处理已自动收好，不占待批阅位置；随时可恢复",
+  },
+  failed: {
+    label: "整理失败",
+    color: "var(--accent-challenge)",
+    bg: "rgba(234, 88, 12, 0.12)",
+    hint: "请求失败，检查 AI 模型配置后可一键重试",
+  },
+  exported: {
+    label: "已存笔记",
+    color: "var(--accent-save)",
+    bg: "rgba(47, 111, 94, 0.14)",
+    hint: "已写入本地 Markdown 笔记",
+  },
+  archived: {
+    label: "已忽略",
+    color: "var(--text-muted)",
+    bg: "var(--bg-subtle)",
+    hint: "已忽略，随时可恢复到待批阅",
+  },
+  escalated: {
+    label: "已问 AI",
+    color: "var(--text-secondary)",
+    bg: "var(--bg-subtle)",
+    hint: "已携带上下文直接转去问 AI",
+  },
+};
+
+export function isLocalLlmUrl(baseUrl: string): boolean {
+  const lower = baseUrl.trim().toLowerCase();
+  return (
+    lower.startsWith("http://localhost") ||
+    lower.startsWith("http://127.0.0.1") ||
+    lower.startsWith("http://[::1]")
+  );
+}
+
+export const LLM_ACCESS_ROUTES = {
+  deepseek: { name: "DeepSeek 官方 API", baseUrl: "https://api.deepseek.com/v1" },
+  openai: { name: "OpenAI 官方 API", baseUrl: "https://api.openai.com/v1" },
+  siliconflow: { name: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1" },
+  openrouter: { name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
+  ollama: { name: "本地 Ollama", baseUrl: "http://127.0.0.1:11434/v1" },
+} as const;
+
+export interface LlmModelAccess {
+  route: keyof typeof LLM_ACCESS_ROUTES;
+  modelId: string;
+}
+
+interface LlmModelPreset {
+  id: string;
+  name: string;
+  access: readonly [LlmModelAccess, ...LlmModelAccess[]];
+}
+
+interface LlmCompanyPreset {
+  id: string;
+  name: string;
+  models: readonly LlmModelPreset[];
+}
+
+export const LLM_COMPANY_PRESETS: readonly LlmCompanyPreset[] = [
+  {
+    id: "openai",
+    name: "OpenAI",
+    models: [
+      { id: "gpt-5.4-mini", name: "GPT-5.4 mini", access: [{ route: "openai", modelId: "gpt-5.4-mini" }] },
+      { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", access: [{ route: "openai", modelId: "gpt-5.6-luna" }] },
+      { id: "gpt-5.6-terra", name: "GPT-5.6 Terra", access: [{ route: "openai", modelId: "gpt-5.6-terra" }] },
+    ],
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic",
+    models: [
+      { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6", access: [{ route: "openrouter", modelId: "anthropic/claude-sonnet-4.6" }] },
+    ],
+  },
+  {
+    id: "google",
+    name: "Google",
+    models: [
+      { id: "gemini-3.5-flash", name: "Gemini 3.5 Flash", access: [{ route: "openrouter", modelId: "google/gemini-3.5-flash" }] },
+      { id: "gemma4-e4b", name: "Gemma 4 E4B", access: [{ route: "ollama", modelId: "gemma4:e4b" }] },
+    ],
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    models: [
+      {
+        id: "deepseek-flash",
+        name: "DeepSeek V4.1 Flash",
+        access: [
+          { route: "deepseek", modelId: "deepseek-flash" },
+          { route: "siliconflow", modelId: "deepseek-ai/DeepSeek-V4.1-Flash" },
+        ],
+      },
+      { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", access: [{ route: "deepseek", modelId: "deepseek-v4-pro" }] },
+    ],
+  },
+  {
+    id: "alibaba",
+    name: "阿里巴巴",
+    models: [
+      { id: "qwen3.8-27b", name: "通义千问 3.8 27B", access: [{ route: "siliconflow", modelId: "Qwen/Qwen3.8-27B" }] },
+      { id: "qwen3.7-plus", name: "通义千问 3.7 Plus", access: [{ route: "openrouter", modelId: "qwen/qwen3.7-plus" }] },
+      { id: "qwen3.5-4b", name: "通义千问 3.5 4B", access: [{ route: "ollama", modelId: "qwen3.5:4b" }] },
+      { id: "qwen3.5-9b", name: "通义千问 3.5 9B", access: [{ route: "ollama", modelId: "qwen3.5:9b" }] },
+      { id: "qwen2.5-7b", name: "通义千问 2.5 7B", access: [{ route: "ollama", modelId: "qwen2.5:7b" }] },
+    ],
+  },
+  {
+    id: "zhipu",
+    name: "智谱",
+    models: [
+      { id: "glm-5.3-flash", name: "GLM-5.3 Flash", access: [{ route: "siliconflow", modelId: "zai-org/GLM-5.3-Flash" }] },
+    ],
+  },
+  {
+    id: "moonshot",
+    name: "月之暗面",
+    models: [
+      {
+        id: "kimi-k2.6",
+        name: "Kimi K2.6",
+        access: [
+          { route: "siliconflow", modelId: "Pro/moonshotai/Kimi-K2.6" },
+          { route: "openrouter", modelId: "moonshotai/kimi-k2.6" },
+        ],
+      },
+    ],
+  },
+  {
+    id: "minimax",
+    name: "MiniMax",
+    models: [
+      { id: "minimax-m2.7", name: "MiniMax M2.7", access: [{ route: "openrouter", modelId: "minimax/minimax-m2.7" }] },
+    ],
+  },
+];
+
+export function findLlmPreset(baseUrl: string, modelId: string) {
+  const normalizedUrl = baseUrl.trim().replace(/\/+$/, "");
+  const normalizedModel = modelId.trim();
+  for (const company of LLM_COMPANY_PRESETS) {
+    for (const model of company.models) {
+      const access = model.access.find((entry) =>
+        LLM_ACCESS_ROUTES[entry.route].baseUrl === normalizedUrl && entry.modelId === normalizedModel,
+      );
+      if (access) return { company, model, access };
+    }
+  }
+  return null;
+}
+
+export interface EscapePreset {
+  id: string;
+  name: string;
+  url: string;
+  supportsDirectPrompt: boolean;
+}
+
+export const ESCAPE_TARGET_PRESETS: EscapePreset[] = [
+  {
+    id: "chatgpt",
+    name: "ChatGPT",
+    url: "https://chatgpt.com/?q={encoded_prompt}",
+    supportsDirectPrompt: true,
+  },
+  {
+    id: "perplexity",
+    name: "Perplexity",
+    url: "https://www.perplexity.ai/search?q={encoded_prompt}",
+    supportsDirectPrompt: true,
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek 网页版",
+    url: "https://chat.deepseek.com/",
+    supportsDirectPrompt: false,
+  },
+  {
+    id: "claude",
+    name: "Claude",
+    url: "https://claude.ai/new",
+    supportsDirectPrompt: false,
+  },
+  {
+    id: "kimi",
+    name: "Kimi",
+    url: "https://kimi.moonshot.cn/",
+    supportsDirectPrompt: false,
+  },
+];
+
+export function getEscapeTargetName(escapeTargetUrl?: string | null): string {
+  if (!escapeTargetUrl) return "AI";
+  const matched = ESCAPE_TARGET_PRESETS.find((p) => p.url === escapeTargetUrl.trim());
+  return matched ? matched.name : "AI";
+}
+
+export function formatRecordAsMarkdown(rec: BeaconRecordItem): string {
+  const title = getPrimaryQuestionTitle(rec.rawInput, rec.restoredQuestion, rec.contextText);
+  const subQuestion = getAiSubQuestion(rec.rawInput, rec.restoredQuestion);
+  const flagBadge = getFlagBadgeLabel(rec.rawInput, rec.contextText);
+  const lines: string[] = [`# ${title}`, "", "## 我的想法与现场", ""];
+
+  if (flagBadge) {
+    lines.push(`- 记录方式：${flagBadge}`);
+  } else if (rec.rawInput.trim()) {
+    lines.push(`- 原始想法：${rec.rawInput.trim()}`);
+  }
+  lines.push(
+    `- 来源现场：${formatSourceName(rec.sourceTitle, rec.sourceApp)}（${formatContextTime(rec.createdAt)}）`,
+  );
+  if (rec.sourceAnchor) {
+    lines.push(`- 原文链接：${rec.sourceAnchor}`);
+  }
+  if (rec.contextText?.trim()) {
+    lines.push("", `> ${rec.contextText.trim().replace(/\n/g, "\n> ")}`);
+  }
+
+  const trimmedNote = rec.userNote?.trim();
+  lines.push("", "## 我的判断与补记", "", trimmedNote ? trimmedNote : "- ");
+
+  if (rec.hookSentence || rec.modules.length > 0 || subQuestion) {
+    lines.push("", "## AI 辅助线索（仅供参考）", "");
+    if (subQuestion) {
+      lines.push(`> AI 切入点：${subQuestion}`, "");
+    }
+    if (rec.hookSentence) {
+      lines.push(`**${rec.hookSentence}**`, "");
+      for (const item of rec.coreInsights) {
+        lines.push(`- ${item}`);
+      }
+      lines.push("");
+    }
+    if (rec.modules.length > 0) {
+      lines.push("### 多视角参考", "");
+      for (const m of rec.modules) {
+        lines.push(`#### ${m.label}`, "", m.content, "");
+      }
+    }
+  }
+
+  return lines.join("\n").trim();
+}

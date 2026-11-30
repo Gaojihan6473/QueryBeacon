@@ -1,0 +1,603 @@
+mod commands;
+mod engine;
+mod export;
+mod llm;
+mod models;
+mod os;
+mod storage;
+
+use crate::commands::{AppState, WindowDragState};
+use crate::engine::{queue, reveal_gate};
+use crate::models::{CaptureOpenedPayload, CaptureSessionContext, ReviewTab};
+use crate::os::edge_probe::{self, EdgeProbeEvent, CAPTURE_OPEN};
+use crate::os::focus;
+use crate::os::hotkey::{self, CAPTURE_PAUSED};
+use crate::os::window_chrome;
+use crate::storage::sqlite::Database;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
+};
+use tokio::sync::Notify;
+
+static SPLASH_HANDOFF_DONE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const EDGE_WIN_LOGICAL_W: f64 = 244.0;
+pub(crate) const EDGE_WIN_LOGICAL_H: f64 = 136.0;
+pub(crate) const CAPTURE_WIN_LOGICAL_W: f64 = 524.0;
+pub(crate) const CAPTURE_PAD_TOP: f64 = 24.0;
+pub(crate) const CAPTURE_PAD_BOTTOM: f64 = 32.0;
+pub(crate) const CAPTURE_DEFAULT_CARD_H: f64 = 106.0;
+// Full scroll area plus the 8px gap above the preview.
+const CAPTURE_SELECTION_PREVIEW_SPACE: f64 = 104.0;
+
+pub(crate) fn position_edge_window(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("beacon-edge") else {
+        return;
+    };
+    window_chrome::strip_transparent_window_frame(&win);
+
+    let ratio = edge_probe::get_edge_anchor_y_ratio();
+    if let Some(work) = window_chrome::primary_work_area_px() {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let win_w = (EDGE_WIN_LOGICAL_W * scale).round() as i32;
+        let win_h = (EDGE_WIN_LOGICAL_H * scale).round() as i32;
+        let anchor_y = work.top + (work.height() as f64 * ratio).round() as i32;
+        let x = work.right - win_w;
+        let y = (anchor_y - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top));
+        if window_chrome::set_window_pos_px(&win, x, y, Some((win_w, win_h))) {
+            return;
+        }
+    }
+
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let pos = monitor.position();
+        let logical_w = size.width as f64 / scale;
+        let logical_h = size.height as f64 / scale;
+        let origin_x = pos.x as f64 / scale;
+        let origin_y = pos.y as f64 / scale;
+
+        let x = origin_x + logical_w - EDGE_WIN_LOGICAL_W;
+        let y = origin_y + logical_h * ratio - EDGE_WIN_LOGICAL_H / 2.0;
+        let _ = win.set_position(LogicalPosition::new(x, y));
+    }
+}
+
+pub(crate) fn position_capture_window(app: &AppHandle, card_height: f64) {
+    let Some(win) = app.get_webview_window("beacon-capture") else {
+        return;
+    };
+    window_chrome::strip_transparent_window_frame(&win);
+
+    let clamped_card_h = card_height.clamp(84.0, 220.0);
+    let win_logical_h = clamped_card_h + CAPTURE_PAD_TOP + CAPTURE_PAD_BOTTOM;
+    let ratio = edge_probe::get_edge_anchor_y_ratio();
+
+    if let Some(work) = window_chrome::primary_work_area_px() {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let win_w = (CAPTURE_WIN_LOGICAL_W * scale).round() as i32;
+        let win_h = (win_logical_h * scale).round() as i32;
+        let anchor_y = work.top + (work.height() as f64 * ratio).round() as i32;
+        let card_center_offset = ((CAPTURE_PAD_TOP + clamped_card_h / 2.0) * scale).round() as i32;
+        let x = work.right - win_w;
+        let y =
+            (anchor_y - card_center_offset).clamp(work.top, (work.bottom - win_h).max(work.top));
+        if window_chrome::set_window_pos_px(&win, x, y, Some((win_w, win_h))) {
+            return;
+        }
+    }
+
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let pos = monitor.position();
+        let logical_w = size.width as f64 / scale;
+        let logical_h = size.height as f64 / scale;
+        let origin_x = pos.x as f64 / scale;
+        let origin_y = pos.y as f64 / scale;
+
+        let x = origin_x + logical_w - CAPTURE_WIN_LOGICAL_W;
+        let y = origin_y + logical_h * ratio - (CAPTURE_PAD_TOP + clamped_card_h / 2.0);
+        let _ = win.set_size(LogicalSize::new(CAPTURE_WIN_LOGICAL_W, win_logical_h));
+        let _ = win.set_position(LogicalPosition::new(x, y));
+    }
+}
+
+fn is_app_window_foreground(app: &AppHandle, label: &str) -> bool {
+    #[cfg(windows)]
+    {
+        app.get_webview_window(label)
+            .and_then(|win| win.hwnd().ok())
+            .map(|hwnd| focus::is_window_foreground(hwnd.0 as isize))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, label);
+        false
+    }
+}
+
+pub(crate) fn trigger_capture(app: &AppHandle, state: &AppState) {
+    let start = Instant::now();
+
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if settings.capture_paused {
+        return;
+    }
+
+    // 边缘兜底：若捕获窗已展开且正处于前台，避免重复触发导致上下文被自身覆盖或窗口闪烁，直接重新聚焦即可
+    if CAPTURE_OPEN.load(Ordering::Acquire) && is_app_window_foreground(app, "beacon-capture") {
+        if let Some(win) = app.get_webview_window("beacon-capture") {
+            let _ = win.set_focus();
+        }
+        return;
+    }
+
+    let review_is_foreground = is_app_window_foreground(app, "beacon-review");
+    let mut ctx = if review_is_foreground {
+        // 用户正在主面板内主动呼出捕获窗：不强行将旧外部窗口拉回前台遮挡主面板
+        CaptureSessionContext::default()
+    } else {
+        focus::capture_prev_hwnd();
+        focus::clear_prev_hwnd_if_invalid();
+        let prev_raw = focus::current_prev_hwnd_raw();
+
+        // 若因点击右缘耳片导致 WebView2 短暂激活本进程，先在毫秒级恢复原外部前台窗口再抓 L1 选区
+        if prev_raw != 0 && focus::is_foreground_current_process() {
+            focus::restore_prev_hwnd();
+            for _ in 0..5 {
+                if focus::is_window_foreground(prev_raw) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
+
+        os::context::l1_selection::capture_foreground_context(prev_raw, &settings)
+    };
+    let latency = start.elapsed().as_millis() as u64;
+    ctx.open_latency_ms = latency;
+
+    if let Ok(mut guard) = state.current_capture.lock() {
+        *guard = ctx.clone();
+    }
+
+    CAPTURE_OPEN.store(true, Ordering::Release);
+    if let Some(edge_win) = app.get_webview_window("beacon-edge") {
+        let _ = edge_win.set_ignore_cursor_events(true);
+        let _ = edge_win.emit("beacon:edge-capture-open", true);
+    }
+
+    let selection_preview_space = if ctx.selection_text().is_some() {
+        CAPTURE_SELECTION_PREVIEW_SPACE
+    } else {
+        0.0
+    };
+    position_capture_window(app, CAPTURE_DEFAULT_CARD_H + selection_preview_space);
+    if let Some(win) = app.get_webview_window("beacon-capture") {
+        window_chrome::strip_transparent_window_frame(&win);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_focus();
+    }
+
+    let _ = app.emit_to(
+        "beacon-capture",
+        "beacon:capture-opened",
+        CaptureOpenedPayload {
+            context: ctx,
+            selection_preview_space,
+        },
+    );
+    let _ = state
+        .db
+        .record_telemetry("capture_open", Some(latency), None);
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open_review = MenuItem::with_id(app, "open_review", "待批阅", true, None::<&str>)?;
+    let open_records = MenuItem::with_id(app, "open_records", "全部记录", true, None::<&str>)?;
+    let open_settings = MenuItem::with_id(app, "open_settings", "设置", true, None::<&str>)?;
+    let toggle_pause =
+        MenuItem::with_id(app, "toggle_pause", "暂停 / 恢复捕获", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 QueryBeacon", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_review,
+            &open_records,
+            &open_settings,
+            &toggle_pause,
+            &quit,
+        ],
+    )?;
+
+    let mut tray_builder = TrayIconBuilder::new();
+    if let Some(icon) = app.default_window_icon() {
+        tray_builder = tray_builder.icon(icon.clone());
+    }
+    let _builder = tray_builder
+        .menu(&menu)
+        .tooltip("QueryBeacon 认知信标")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open_review" => {
+                commands::open_or_focus_review(app, ReviewTab::Review);
+            }
+            "open_records" => {
+                commands::open_or_focus_review(app, ReviewTab::Records);
+            }
+            "open_settings" => {
+                commands::open_or_focus_review(app, ReviewTab::Settings);
+            }
+            "toggle_pause" => {
+                let state = app.state::<AppState>();
+                if let Ok(mut settings) = state.db.get_settings() {
+                    settings.capture_paused = !settings.capture_paused;
+                    CAPTURE_PAUSED.store(settings.capture_paused, Ordering::Release);
+                    let _ = state.db.save_settings(&settings);
+                    reveal_gate::evaluate_and_emit(app, &state.db);
+                }
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                let ready = app
+                    .state::<AppState>()
+                    .db
+                    .count_ready_beacons()
+                    .unwrap_or(0);
+                let target_tab = if ready > 0 {
+                    ReviewTab::Review
+                } else {
+                    ReviewTab::Records
+                };
+                commands::open_or_focus_review(app, target_tab);
+            }
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+/// 防止通过桌面快捷方式重复双击拉起多个实例（叠加托盘与全局键盘钩子）。
+/// 使用 Windows 内核级独占文件句柄（share_mode(0)）：零 unsafe、零新增依赖，
+/// 进程正常退出或异常强杀时均由操作系统自动释放锁，不会残留死锁。
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let lock_path = match std::env::var_os("QUERYBEACON_TEST_DATA_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let p = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&p);
+            p.join("querybeacon.single_instance.lock")
+        }
+        _ => std::env::temp_dir().join("querybeacon.single_instance.lock"),
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(lock_path)
+        .ok()
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance() -> Option<()> {
+    Some(())
+}
+
+fn compute_edge_anchor_y_in_work_area(app: &AppHandle) -> f64 {
+    let ratio = edge_probe::get_edge_anchor_y_ratio();
+    if let Some(work) = window_chrome::primary_work_area_px() {
+        let scale = app
+            .get_webview_window("beacon-edge")
+            .and_then(|w| w.scale_factor().ok())
+            .unwrap_or(1.0);
+        let win_h = (EDGE_WIN_LOGICAL_H * scale).round() as i32;
+        let anchor_y = work.top + (work.height() as f64 * ratio).round() as i32;
+        let edge_y = (anchor_y - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top));
+        let center_y = edge_y + win_h / 2;
+        return ((center_y - work.top) as f64 / work.height() as f64).clamp(0.05, 0.95);
+    }
+    ratio.clamp(0.05, 0.95)
+}
+
+fn spawn_splash_window(app: &AppHandle) -> bool {
+    let target_y_ratio = compute_edge_anchor_y_in_work_area(app);
+    let url = format!("index.html?window=splash&anchorY={target_y_ratio:.5}");
+
+    let Ok(win) = WebviewWindowBuilder::new(app, "beacon-splash", WebviewUrl::App(url.into()))
+        .title("QueryBeacon Intro")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+    else {
+        return false;
+    };
+
+    window_chrome::strip_transparent_window_frame(&win);
+    let _ = win.set_ignore_cursor_events(true);
+
+    if let Some(work) = window_chrome::primary_work_area_px() {
+        let work_w = (work.right - work.left).max(1);
+        let work_h = work.height();
+        let _ = window_chrome::set_window_pos_px(&win, work.left, work.top, Some((work_w, work_h)));
+    } else if let Ok(Some(monitor)) = win.primary_monitor() {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let _ = window_chrome::set_window_pos_px(
+            &win,
+            pos.x,
+            pos.y,
+            Some((size.width as i32, size.height as i32)),
+        );
+    }
+
+    true
+}
+
+pub(crate) fn reveal_splash_window(app: &AppHandle) {
+    if SPLASH_HANDOFF_DONE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("beacon-splash") {
+        window_chrome::strip_transparent_window_frame(&win);
+        let _ = win.set_ignore_cursor_events(true);
+        let _ = win.show();
+    }
+}
+
+pub(crate) fn complete_splash_handoff(app: &AppHandle) {
+    if SPLASH_HANDOFF_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        position_edge_window(&handle);
+        if let Some(edge_win) = handle.get_webview_window("beacon-edge") {
+            window_chrome::strip_transparent_window_frame(&edge_win);
+            window_chrome::apply_no_activate_style(&edge_win);
+            let _ = edge_win.show();
+        }
+        let _ = handle.emit_to("beacon-edge", "beacon:capture-flash", ());
+
+        // 留出极短一帧完成真实停靠小块重绘后再销毁开场全屏窗口，保证零闪烁且零常驻内存
+        let close_app = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            let destroy_app = close_app.clone();
+            let _ = close_app.run_on_main_thread(move || {
+                if let Some(splash) = destroy_app.get_webview_window("beacon-splash") {
+                    let _ = splash.close();
+                }
+            });
+
+            // 若首次尚未配置 API Key，在开场归位右侧后再温和弹出设置引导窗
+            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+            if let Ok(key_status) = storage::credentials::get_api_key_status() {
+                if !key_status.configured {
+                    commands::open_or_focus_review(&close_app, ReviewTab::Settings);
+                }
+            }
+        });
+    });
+}
+
+fn prepare_app_state(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let (db_path, default_export) = match std::env::var_os("QUERYBEACON_TEST_DATA_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let root = std::path::PathBuf::from(dir);
+            (
+                root.join("querybeacon.db"),
+                root.join("export").to_string_lossy().into_owned(),
+            )
+        }
+        _ => {
+            let app_data = app.path().app_data_dir()?;
+            let default_export = app
+                .path()
+                .document_dir()
+                .unwrap_or_else(|_| app_data.clone())
+                .join("QueryBeacon")
+                .to_string_lossy()
+                .into_owned();
+            (app_data.join("querybeacon.db"), default_export)
+        }
+    };
+
+    let db = Arc::new(Database::open(&db_path, default_export)?);
+    if let Ok(settings) = db.get_settings() {
+        CAPTURE_PAUSED.store(settings.capture_paused, Ordering::Release);
+        edge_probe::set_edge_anchor_y_ratio(settings.edge_anchor_y_ratio);
+    }
+
+    app.manage(AppState {
+        db,
+        queue_notify: Arc::new(Notify::new()),
+        current_capture: Mutex::new(CaptureSessionContext::default()),
+        drag_state: Mutex::new(WindowDragState::default()),
+    });
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let Some(_instance_guard) = acquire_single_instance() else {
+        tracing::info!("QueryBeacon 已在后台运行，跳过重复实例启动");
+        return;
+    };
+
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            let db = &state.db;
+            let handle = app.handle().clone();
+            if let Some(edge_win) = handle.get_webview_window("beacon-edge") {
+                window_chrome::apply_no_activate_style(&edge_win);
+                let _ = edge_win.set_ignore_cursor_events(true);
+            }
+            position_edge_window(&handle);
+            position_capture_window(&handle, CAPTURE_DEFAULT_CARD_H);
+            setup_tray(&handle)?;
+            reveal_gate::evaluate_and_emit(&handle, db);
+
+            queue::spawn_inference_worker(
+                handle.clone(),
+                Arc::clone(db),
+                Arc::clone(&state.queue_notify),
+            );
+            reveal_gate::spawn_reveal_gate_scheduler(handle.clone(), Arc::clone(db));
+            engine::metabolism::spawn_metabolism_scheduler(handle.clone(), Arc::clone(db));
+
+            // 键盘双击触发通道
+            let (hk_tx, hk_rx) = mpsc::sync_channel::<()>(4);
+            hotkey::spawn_hotkey_listener(hk_tx);
+            let hk_app = handle.clone();
+            std::thread::Builder::new()
+                .name("qb-hotkey-dispatch".to_string())
+                .spawn(move || {
+                    while hk_rx.recv().is_ok() {
+                        let app_clone = hk_app.clone();
+                        let _ = hk_app.run_on_main_thread(move || {
+                            let state = app_clone.state::<AppState>();
+                            trigger_capture(&app_clone, &state);
+                        });
+                    }
+                })
+                .ok();
+
+            // 25Hz 右边缘停靠小块悬停探测通道（仅负责悬停态与点击/拖拽交互，不自动展开）
+            let (edge_tx, edge_rx) = mpsc::sync_channel::<EdgeProbeEvent>(16);
+            edge_probe::spawn_edge_probe(edge_tx);
+            let edge_app = handle.clone();
+            std::thread::Builder::new()
+                .name("qb-edge-dispatch".to_string())
+                .spawn(move || {
+                    while let Ok(evt) = edge_rx.recv() {
+                        let app_clone = edge_app.clone();
+                        let _ = edge_app.run_on_main_thread(move || match evt {
+                            EdgeProbeEvent::HoverChanged(hovered) => {
+                                if hovered {
+                                    // 鼠标悬停到右缘耳片瞬间即提前锁定外部活动窗口，避免点击耳片时丢失选区来源
+                                    focus::capture_prev_hwnd();
+                                }
+                                if let Some(win) = app_clone.get_webview_window("beacon-edge") {
+                                    let _ = win.set_ignore_cursor_events(!hovered);
+                                    let _ = win.emit("beacon:edge-hover", hovered);
+                                }
+                            }
+                        });
+                    }
+                })
+                .ok();
+
+            // 启动时先播放 ~2.2s 中央 Logo 开场并自然收束归位至右缘，再无缝交接给真实停靠小块
+            tauri::async_runtime::spawn(async move {
+                let splash_created = spawn_splash_window(&handle);
+                let fallback_ms = if splash_created { 3400 } else { 120 };
+                tokio::time::sleep(std::time::Duration::from_millis(fallback_ms)).await;
+                complete_splash_handoff(&handle);
+            });
+
+            tracing::info!(
+                "QueryBeacon v0.1 已启动就绪：双击右 Alt 或点击主屏右缘停靠小块即可吹出气泡，双态均支持自由拖动，展开后 10 秒无操作自动收起"
+            );
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_capture_context,
+            commands::strip_capture_context,
+            commands::submit_beacon,
+            commands::escape_to_ai,
+            commands::cancel_capture,
+            commands::finish_capture_hide,
+            commands::open_capture_from_edge,
+            commands::resize_capture_window,
+            commands::begin_edge_drag,
+            commands::update_edge_drag,
+            commands::end_edge_drag,
+            commands::begin_capture_drag,
+            commands::update_capture_drag,
+            commands::end_capture_drag,
+            commands::get_edge_state,
+            commands::open_review_window,
+            commands::close_review_window,
+            commands::trigger_capture_test,
+            commands::list_ready_beacons,
+            commands::list_all_records,
+            commands::save_user_note,
+            commands::reanalyze_beacon_with_hint,
+            commands::review_export_beacon,
+            commands::review_archive_beacon,
+            commands::restore_beacon_to_ready,
+            commands::retry_single_beacon,
+            commands::delete_beacon,
+            commands::undo_delete_beacon,
+            commands::escape_record_to_ai,
+            commands::open_external_anchor,
+            commands::open_export_directory,
+            commands::copy_text_to_clipboard,
+            commands::test_llm_connection,
+            commands::get_telemetry_summary,
+            commands::retry_failed_beacons,
+            commands::get_settings,
+            commands::save_settings,
+            commands::get_api_key_status,
+            commands::save_api_key,
+            commands::delete_api_key,
+            commands::splash_ready,
+            commands::finish_splash,
+        ])
+        .build(tauri::generate_context!());
+
+    match app {
+        Ok(app) => {
+            // Tauri creates the configured WebViews before running the setup hook.
+            if let Err(err) = prepare_app_state(app.handle()) {
+                tracing::error!("QueryBeacon state initialization failed: {err}");
+                return;
+            }
+            app.run(|_, _| {});
+        }
+        Err(err) => tracing::error!("Tauri application failed: {err}"),
+    }
+}

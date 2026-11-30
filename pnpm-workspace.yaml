@@ -1,0 +1,6 @@
+allowBuilds:
+  esbuild: true
+  "@tailwindcss/oxide": true
+  "@parcel/watcher": true
+minimumReleaseAgeExclude:
+  - "@tauri-apps/api@2.13.0"

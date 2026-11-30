@@ -1,0 +1,650 @@
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+import { DatabaseSync } from "node:sqlite";
+
+const ROOT = process.cwd();
+const EXE_PATH = process.env.QB_SMOKE_EXE
+  ? path.resolve(process.env.QB_SMOKE_EXE)
+  : path.join(ROOT, "src-tauri", "target", "release", "querybeacon.exe");
+const CDP_PORT = Number(process.env.QB_SMOKE_PORT || 19222);
+
+function parseScreenshotDir() {
+  const arg = process.argv.find((a) => a.startsWith("--screenshots="));
+  return arg ? arg.slice("--screenshots=".length) : null;
+}
+
+const SCREENSHOT_DIR = parseScreenshotDir();
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(fn, { timeoutMs = 10_000, intervalMs = 150, label = "condition" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const val = await fn();
+      if (val) return val;
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(intervalMs);
+  }
+  const detail = lastErr ? ` (${String(lastErr)})` : "";
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}${detail}`);
+}
+
+async function listTargets() {
+  const resp = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`);
+  if (!resp.ok) throw new Error(`CDP HTTP ${resp.status}`);
+  return await resp.json();
+}
+
+function findWindowTarget(targets, windowName) {
+  return targets.find(
+    (t) =>
+      t.type === "page" &&
+      typeof t.url === "string" &&
+      t.url.includes(`window=${windowName}`),
+  );
+}
+
+class CdpSession {
+  constructor(wsUrl, label) {
+    this.wsUrl = wsUrl;
+    this.label = label;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.errors = [];
+    this.ws = null;
+  }
+
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`WS connect timeout: ${this.label}`)), 5000);
+      this.ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      this.ws.addEventListener("error", (err) => {
+        clearTimeout(timer);
+        reject(new Error(`WS error (${this.label}): ${err?.message || "unknown"}`));
+      });
+    });
+
+    this.ws.addEventListener("message", (evt) => {
+      const msg = JSON.parse(String(evt.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) {
+          reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+        } else {
+          resolve(msg.result);
+        }
+        return;
+      }
+
+      if (msg.method === "Runtime.exceptionThrown") {
+        const details = msg.params?.exceptionDetails;
+        const text =
+          details?.exception?.description ||
+          details?.exception?.value ||
+          details?.text ||
+          "Uncaught JS exception";
+        this.errors.push(`[${this.label}] exception: ${String(text)}`);
+      } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
+        const text = (msg.params.args || [])
+          .map((a) => a.value ?? a.description ?? "")
+          .join(" ");
+        this.errors.push(`[${this.label}] console.error: ${text}`);
+      }
+    });
+
+    await this.send("Runtime.enable");
+    await this.send("Page.enable");
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP call timeout: ${method} (${this.label})`));
+      }, 8000);
+
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evalJson(expression) {
+    const res = await this.send("Runtime.evaluate", {
+      expression: `(async () => { return (${expression}); })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(
+        `Eval exception in ${this.label}: ${
+          res.exceptionDetails.exception?.description || res.exceptionDetails.text
+        }`,
+      );
+    }
+    return res.result?.value;
+  }
+
+  async screenshot(outFile) {
+    if (!SCREENSHOT_DIR) return;
+    fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+    const res = await this.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(SCREENSHOT_DIR, outFile), Buffer.from(res.data, "base64"));
+  }
+
+  close() {
+    try {
+      this.ws?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function run() {
+  if (!fs.existsSync(EXE_PATH)) {
+    const hint = process.env.QB_SMOKE_EXE
+      ? "Check the QB_SMOKE_EXE path."
+      : 'Run "pnpm build:desktop" first.';
+    throw new Error(`Release binary not found: ${EXE_PATH}. ${hint}`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qb-smoke-"));
+  const webviewDir = path.join(tmpDir, "webview2");
+  fs.mkdirSync(webviewDir, { recursive: true });
+
+  console.log(`[smoke] Launching isolated Release binary (CDP port ${CDP_PORT})...`);
+  const child = spawn(EXE_PATH, [], {
+    cwd: ROOT,
+    stdio: "ignore",
+    env: {
+      ...process.env,
+      QUERYBEACON_TEST_DATA_DIR: tmpDir,
+      WEBVIEW2_USER_DATA_FOLDER: webviewDir,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
+    },
+  });
+
+  const sessions = [];
+  const allErrors = [];
+
+  const attach = async (target, label) => {
+    const s = new CdpSession(target.webSocketDebuggerUrl, label);
+    await s.connect();
+    sessions.push(s);
+    return s;
+  };
+
+  try {
+    // 1. 等待基础常驻窗口就绪
+    const { edgeTarget, captureTarget } = await waitFor(
+      async () => {
+        const targets = await listTargets();
+        const e = findWindowTarget(targets, "edge");
+        const c = findWindowTarget(targets, "capture");
+        if (e && c) return { edgeTarget: e, captureTarget: c };
+        return null;
+      },
+      { timeoutMs: 15_000, label: "edge & capture CDP targets" },
+    );
+    console.log("[smoke] Core windows detected (beacon-edge, beacon-capture).");
+
+    const edge = await attach(edgeTarget, "edge");
+    const capture = await attach(captureTarget, "capture");
+    await capture.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+
+    // 等待开场动画结束（splash 窗口自动关闭，最多 6s）
+    await waitFor(
+      async () => {
+        const targets = await listTargets();
+        return !findWindowTarget(targets, "splash");
+      },
+      { timeoutMs: 6_500, label: "splash window handoff & close" },
+    );
+    console.log("[smoke] Splash handoff completed cleanly.");
+
+    // 2. 验证停靠小块已挂载且零报错
+    const edgeButtonExists = await waitFor(
+      () => edge.evalJson(`Boolean(document.querySelector('button[aria-label*="停靠小块"]'))`),
+      { timeoutMs: 5_000, label: "edge dock button mount" },
+    );
+    if (!edgeButtonExists) throw new Error("Edge dock button failed to mount");
+
+    // 3. 若首次启动无 API Key 自动弹出了引导设置窗，先验证非白屏再关闭，确保后续测试“从零动态创建主面板”
+    await sleep(450);
+    const initialTargets = await listTargets();
+    const initialReviewTarget = findWindowTarget(initialTargets, "review");
+    if (initialReviewTarget) {
+      const initialReview = await attach(initialReviewTarget, "review-initial");
+      const initialText = await waitFor(
+        async () => {
+          const text = await initialReview.evalJson(`document.body.innerText.trim()`);
+          return text.includes("QueryBeacon") ? text : null;
+        },
+        { timeoutMs: 8_000, label: "initial guided review window render" },
+      );
+      if (initialText.includes("界面加载出现异常")) {
+        throw new Error(`Initial review window hit ErrorBoundary: ${initialText}`);
+      }
+      console.log("[smoke] Initial guided review window rendered cleanly; closing to test fresh open...");
+      await initialReview.evalJson(`(() => {
+        const btn = document.querySelector('button[title*="关闭窗口"]');
+        if (!btn) throw new Error("Close button missing");
+        btn.click();
+        return true;
+      })()`);
+      initialReview.close();
+      await waitFor(
+        async () => !findWindowTarget(await listTargets(), "review"),
+        { timeoutMs: 5_000, label: "initial review window close" },
+      );
+    }
+
+    const deletedRecordText = "撤销删除冒烟测试记录";
+    const deletedRecordNote = "恢复时应保留这条批注";
+    const db = new DatabaseSync(path.join(tmpDir, "querybeacon.db"));
+    try {
+      const now = Date.now();
+      db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app,
+        source_title, status, created_at, reviewed_at, expires_at, user_note)
+        VALUES ('smoke-delete-undo', ?, 'normal', 'None', '', '', 'archived', ?, ?, ?, ?)`)
+        .run(deletedRecordText, now, now, now, deletedRecordNote);
+      const ready = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source,
+        source_app, source_title, status, created_at, analyzed_at, expires_at)
+        VALUES ('smoke-ignore-undo', '忽略提示冒烟测试记录', 'normal', 'None', '', '', 'ready', ?, ?, ?)`)
+        .run(now - 1000, now, now + 60_000);
+      db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
+        core_insights_json, modules_json, topic_tags_json, model_used, created_at)
+        VALUES (?, '测试问题', '测试线索', '[]', '[]', '[]', 'smoke', ?)`)
+        .run(ready.lastInsertRowid, now);
+    } finally {
+      db.close();
+    }
+
+    // 4. 呼出展开态捕获窗，校验右上角「打开主面板」图标存在并真实点击
+    await edge.evalJson(`window.__TAURI_INTERNALS__.invoke("open_capture_from_edge")`);
+    await waitFor(
+      () =>
+        capture.evalJson(
+          `Boolean(document.querySelector('.qb-bubble-open') && document.querySelector('button[aria-label="打开主面板"]'))`,
+        ),
+      { timeoutMs: 5_000, label: "capture bubble open with top-right panel icon" },
+    );
+    await sleep(260);
+    await capture.screenshot("smoke_capture.png");
+    console.log("[smoke] Capture bubble opened cleanly with top-right main panel icon.");
+
+    // 注入已知的捕获事件，避免测试依赖当时的前台应用和选区。
+    const showCaptureContext = (context, selectionPreviewSpace = 0) => capture.evalJson(`window.__TAURI_INTERNALS__.invoke("plugin:event|emit_to", ${JSON.stringify({
+      target: { kind: "AnyLabel", label: "beacon-capture" },
+      event: "beacon:capture-opened",
+      payload: {
+        context: {
+          source: "None", contextText: null, selectionCharLen: 0,
+          sourceApp: "example.exe", sourceTitle: "示例窗口", sourceAnchor: "https://example.com", openLatencyMs: 0,
+          ...context,
+        },
+        selectionPreviewSpace,
+      },
+    })})`);
+    await showCaptureContext({});
+    await waitFor(
+      () => capture.evalJson(`document.body.innerText.includes("本地来源 · 示例窗口") &&
+        !document.querySelector('button[aria-controls="capture-selection-preview"]') &&
+        document.querySelector('button[aria-label="存入队列"]').disabled`),
+      { timeoutMs: 3_000, label: "window source stays local and cannot be submitted without input" },
+    );
+
+    const selectionText = Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行选区测试文字`).join("\n");
+    // Match the initial native dimensions for a capture with selected text.
+    const selectionPreviewSpace = 104;
+    const originalHeight = await capture.evalJson(`innerHeight`);
+    await capture.evalJson(`window.__TAURI_INTERNALS__.invoke('resize_capture_window', { cardHeight: ${106 + selectionPreviewSpace} })`);
+    await waitFor(() => capture.evalJson(`innerHeight >= ${originalHeight + selectionPreviewSpace - 2}`), {
+      timeoutMs: 3_000, label: "selection capture viewport is already tall enough before expansion",
+    });
+    await showCaptureContext({ source: "L1Selection", contextText: selectionText, selectionCharLen: selectionText.length }, selectionPreviewSpace);
+    await waitFor(
+      () => capture.evalJson(`document.querySelector('.qb-bubble-open button[aria-controls="capture-selection-preview"]')
+        ?.textContent.includes("已附带选区") && !document.querySelector('button[aria-label="存入队列"]').disabled`),
+      { timeoutMs: 3_000, label: "captured selection can be submitted on its own" },
+    );
+    const toggleSelectionAndObserve = async (expanded) => {
+      const result = await capture.evalJson(`(async () => {
+        const button = document.querySelector('button[aria-controls="capture-selection-preview"]');
+        const disclosure = document.querySelector('.qb-capture-selection');
+        const preview = document.getElementById('capture-selection-preview');
+        const fullHeight = preview.offsetHeight + 8;
+        const startingWindowHeight = innerHeight;
+        const started = performance.now();
+        let interpolated = false;
+        let clipped = false;
+        let windowResized = false;
+        button.click();
+        while (performance.now() - started < 800) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          const height = disclosure.offsetHeight;
+          if (height > 2 && height < fullHeight - 2) {
+            interpolated = true;
+          }
+          windowResized ||= innerHeight !== startingWindowHeight;
+          const card = document.querySelector('.qb-bubble-shell').getBoundingClientRect();
+          clipped ||= card.top < -1 || card.bottom > innerHeight + 1;
+          const finished = ${expanded}
+            ? height === fullHeight && preview.getAttribute('aria-hidden') === 'false'
+            : height === 0 && preview.tabIndex === -1 && performance.now() - started >= 350;
+          if (finished) return { finished, interpolated, clipped, windowResized, startingWindowHeight, finalWindowHeight: innerHeight };
+        }
+        return { finished: false, interpolated, clipped, windowResized, startingWindowHeight, finalWindowHeight: innerHeight };
+      })()`);
+      if (!result.finished || !result.interpolated || result.clipped || result.windowResized) {
+        throw new Error(`Selection preview ${expanded ? "expand" : "collapse"} failed: ${JSON.stringify(result)}`);
+      }
+    };
+    await toggleSelectionAndObserve(true);
+    await waitFor(
+      () => capture.evalJson(`(() => {
+        const preview = document.getElementById('capture-selection-preview');
+        return preview && preview.getAttribute('aria-hidden') === 'false' && preview.scrollHeight > preview.clientHeight &&
+          preview.textContent === ${JSON.stringify(selectionText)} &&
+          document.querySelector('.qb-bubble-open').getBoundingClientRect().bottom <= innerHeight;
+      })()`),
+      { timeoutMs: 3_000, label: "selection preview shows the full original text in a scrollable panel" },
+    );
+    await capture.screenshot("smoke_capture_selection.png");
+    await toggleSelectionAndObserve(false);
+    await toggleSelectionAndObserve(true);
+    await capture.evalJson(`document.querySelector('button[aria-label="移除选区和本地来源"]').click()`);
+    await waitFor(
+      () => capture.evalJson(`!document.getElementById('capture-selection-preview') &&
+        document.querySelector('button[aria-label="存入队列"]').disabled &&
+        document.body.innerText.includes("已移除选区和本地来源")`),
+      { timeoutMs: 3_000, label: "context removal clears preview and disables empty submission" },
+    );
+    console.log("[smoke] Selection preview expands and collapses without clipping or resizing the native window. Source and removal passed.");
+
+    // 真实点击展开态右上角「打开主面板」图标 -> 触发动态创建 beacon-review
+    await capture.evalJson(`(() => {
+      const btn = document.querySelector('button[aria-label="打开主面板"]');
+      if (!btn) throw new Error("Open panel icon missing");
+      btn.click();
+      return true;
+    })()`);
+
+    // 5. 核心断言：主面板必须成功创建并完成渲染（严防 Windows WebView2 建窗死锁白屏）
+    const reviewTarget = await waitFor(
+      async () => findWindowTarget(await listTargets(), "review"),
+      { timeoutMs: 8_000, label: "fresh beacon-review target creation" },
+    );
+    const review = await attach(reviewTarget, "review");
+    await review.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+
+    const renderedText = await waitFor(
+      async () => {
+        const text = await review.evalJson(`document.body.innerText.trim()`);
+        if (
+          text.includes("QueryBeacon") &&
+          text.includes("待批阅") &&
+          text.includes("全部记录") &&
+          text.includes("设置")
+        ) {
+          return text;
+        }
+        return null;
+      },
+      { timeoutMs: 8_000, label: "beacon-review non-blank DOM render" },
+    );
+    if (renderedText.includes("界面加载出现异常")) {
+      throw new Error(`Review window hit ErrorBoundary: ${renderedText}`);
+    }
+    console.log("[smoke] Main panel created & rendered cleanly (zero white screen).");
+
+    const clickButtonByText = async (label, exact = false) => {
+      const clicked = await review.evalJson(`(() => {
+        const buttons = Array.from(document.querySelectorAll('button'));
+        const label = ${JSON.stringify(label)};
+        const target = buttons.find((b) => ${exact}
+          ? b.innerText.trim() === label
+          : b.innerText.includes(label));
+        if (!target) return false;
+        target.click();
+        return true;
+      })()`);
+      if (!clicked) throw new Error(`Button not found in main panel: ${label}`);
+      await sleep(180);
+    };
+
+    const waitForUndoFade = (message) => waitFor(
+      () => review.evalJson(`(() => {
+        const toast = document.querySelector('.qb-undo-toast');
+        if (toast?.querySelector('[role="status"]')?.textContent !== ${JSON.stringify(message)}) return false;
+        const opacity = Number(getComputedStyle(toast).opacity);
+        return opacity > 0 && opacity < 1 && !toast.querySelector('button').disabled;
+      })()`),
+      { timeoutMs: 6_000, intervalMs: 35, label: `clickable undo fades out for ${message}` },
+    );
+
+    // 遍历三大主 Tab 与五个设置子分组
+    await clickButtonByText("待批阅");
+    await waitFor(
+      () => review.evalJson(`document.body.innerText.includes("待批阅")`),
+      { timeoutMs: 3_000, label: "Review tab content" },
+    );
+    await review.screenshot("smoke_review.png");
+    await clickButtonByText("忽略", true);
+    await waitForUndoFade("已忽略");
+    await waitFor(() => review.evalJson(`!document.querySelector('.qb-undo-toast')`), {
+      timeoutMs: 1_000, label: "ignore undo disappears after fading",
+    });
+
+    await clickButtonByText("全部记录");
+    await waitFor(
+      () =>
+        review.evalJson(
+          `Boolean(document.querySelector('input[placeholder*="搜索记过的问题"]'))`,
+        ),
+      { timeoutMs: 3_000, label: "Records tab search bar" },
+    );
+    await review.screenshot("smoke_records.png");
+
+    const isRestoredRecordVisible = () => review.evalJson(`
+      document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
+      document.querySelector('textarea')?.value === ${JSON.stringify(deletedRecordNote)} &&
+      Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('恢复到待批阅'))
+    `);
+    const verifyRestoredRecord = async (label) => {
+      await waitFor(() => review.evalJson(`document.body.innerText.includes(${JSON.stringify(deletedRecordText)})`), {
+        timeoutMs: 3_000, label,
+      });
+      await clickButtonByText(deletedRecordText);
+      await waitFor(isRestoredRecordVisible, { timeoutMs: 3_000, label: `${label} with its original status and note` });
+    };
+    const deleteRecord = async () => {
+      await clickButtonByText("删除", true);
+      await clickButtonByText("确认删除", true);
+      await waitFor(
+        () => review.evalJson(`!document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
+          document.querySelector('[role="status"]')?.innerText === '已删除该记录'`),
+        { timeoutMs: 3_000, label: "record disappears and offers undo" },
+      );
+    };
+    await verifyRestoredRecord("archived fixture");
+    await deleteRecord();
+    await clickButtonByText("撤销", true);
+    await verifyRestoredRecord("record restored by undo button");
+    await deleteRecord();
+    await review.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, cancelable: true }))`);
+    await verifyRestoredRecord("record restored by Ctrl+Z");
+    await deleteRecord();
+    await waitForUndoFade("已删除该记录");
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('[role="status"]') &&
+        !document.body.innerText.includes(${JSON.stringify(deletedRecordText)})`),
+      { timeoutMs: 6_000, label: "five-second delete undo expires" },
+    );
+    console.log("[smoke] Delete undo verified through the button and Ctrl+Z. Both undo prompts fade out at expiry.");
+
+    await clickButtonByText("设置");
+    for (const [navLabel, heading] of [
+      ["AI 模型配置", "AI 模型配置"],
+      ["捕获与提醒", "捕获与提醒节奏"],
+      ["笔记与隐私", "笔记导出与隐私保护"],
+      ["快捷键引导", "快捷键与操作引导"],
+      ["统计与诊断", "使用统计与后台诊断"],
+    ]) {
+      await clickButtonByText(navLabel);
+      await waitFor(
+        () => review.evalJson(`document.body.innerText.includes(${JSON.stringify(heading)})`),
+        { timeoutMs: 3_000, label: `Settings section ${navLabel}` },
+      );
+      if (navLabel === "AI 模型配置") {
+        const select = async (id, value) => {
+          await review.evalJson(`(() => {
+            const element = document.getElementById(${JSON.stringify(id)});
+            element.value = ${JSON.stringify(value)};
+            element.dispatchEvent(new Event('change', { bubbles: true }));
+          })()`);
+        };
+        const readModelFields = () => review.evalJson(`({
+          baseUrl: document.querySelector('input[placeholder="https://api.deepseek.com/v1"]').value,
+          model: document.querySelector('input[placeholder="例如 deepseek-flash"]').value,
+        })`);
+        const before = await readModelFields();
+        await select("model-company", "anthropic");
+        const companyOnly = await readModelFields();
+        if (companyOnly.baseUrl !== before.baseUrl || companyOnly.model !== before.model) {
+          throw new Error("Choosing a model company unexpectedly changed the endpoint or model");
+        }
+        await select("model-preset", "claude-sonnet-4.6");
+        await waitFor(
+          async () => {
+            const fields = await readModelFields();
+            return fields.model === "anthropic/claude-sonnet-4.6"
+              && fields.baseUrl === "https://openrouter.ai/api/v1";
+          },
+          { timeoutMs: 3_000, label: "Anthropic model maps to the OpenRouter access route" },
+        );
+
+        await select("model-company", "deepseek");
+        await select("model-preset", "deepseek-flash");
+        const choices = await review.evalJson(`({
+          modelCount: [...document.querySelector('#model-preset').options]
+            .filter((option) => option.textContent === 'DeepSeek V4.1 Flash').length,
+          routes: [...document.querySelector('#model-access').options]
+            .map((option) => option.value).filter(Boolean),
+          activeRoute: document.querySelector('#model-access').value,
+        })`);
+        if (choices.modelCount !== 1 || choices.routes.join(",") !== "deepseek,siliconflow" || choices.activeRoute) {
+          throw new Error("DeepSeek Flash should appear once with two separately selectable access routes");
+        }
+        await select("model-access", "siliconflow");
+        await waitFor(
+          async () => {
+            const fields = await readModelFields();
+            return fields.model === "deepseek-ai/DeepSeek-V4.1-Flash"
+              && fields.baseUrl === "https://api.siliconflow.cn/v1";
+          },
+          { timeoutMs: 3_000, label: "model access route populates the correct endpoint and ID" },
+        );
+        await review.screenshot("smoke_settings_ai.png");
+        await clickButtonByText("全部记录");
+        await clickButtonByText("设置");
+        await waitFor(
+          async () => {
+            const fields = await readModelFields();
+            return fields.model === before.model && fields.baseUrl === before.baseUrl;
+          },
+          { timeoutMs: 3_000, label: "unsaved model selection does not replace the saved model" },
+        );
+        console.log("[smoke] Company grouping, model de-duplication and access routes verified.");
+      }
+    }
+    console.log("[smoke] All main tabs & 5 settings sections verified.");
+
+    await clickButtonByText("捕获与提醒");
+    await waitFor(
+      () => review.evalJson(`document.querySelector('input[name="revealMode"]:checked')?.value === 'fixedWindow'
+        && document.querySelectorAll('input[type="time"]').length === 4`),
+      { timeoutMs: 3_000, label: "default fixed reminder controls" },
+    );
+    await review.evalJson(`document.querySelector('input[value="afterCapture"]').click()`);
+    await waitFor(
+      () => review.evalJson(`document.querySelector('select')?.value === '5'
+        && !document.querySelector('input[type="time"]')`),
+      { timeoutMs: 3_000, label: "five-hour delayed reminder controls" },
+    );
+    await review.screenshot("smoke_settings_reminder.png");
+    await review.evalJson(`(() => {
+      const selection = document.querySelector('select');
+      selection.value = '8';
+      selection.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await clickButtonByText("保存修改");
+    await waitFor(
+      async () => {
+        const settings = await review.evalJson(`window.__TAURI_INTERNALS__.invoke('get_settings')`);
+        return settings.revealMode === "afterCapture" && settings.revealDelayHours === 8;
+      },
+      { timeoutMs: 3_000, label: "delayed reminder persisted via IPC" },
+    );
+    console.log("[smoke] Reminder mode switching and persistence verified.");
+
+    for (const s of sessions) {
+      allErrors.push(...s.errors);
+    }
+    if (allErrors.length > 0) {
+      throw new Error(`Console/runtime errors detected:\n${allErrors.join("\n")}`);
+    }
+
+    console.log("[smoke] PASS — Release binary verified end-to-end with zero errors.");
+  } finally {
+    for (const s of sessions) s.close();
+    if (child.pid) {
+      try {
+        execFileSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
+          stdio: "ignore",
+        });
+      } catch {
+        // process may already have exited
+      }
+    }
+    await sleep(300);
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // best-effort temp cleanup
+    }
+  }
+}
+
+run().catch((err) => {
+  console.error("[smoke] FAIL:", err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

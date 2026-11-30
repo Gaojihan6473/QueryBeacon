@@ -1,0 +1,380 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextSource {
+    L1Selection,
+    Stripped,
+    PrivacyBlocked,
+    None,
+}
+
+impl ContextSource {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Self::L1Selection => "L1_selection",
+            Self::Stripped => "stripped",
+            Self::PrivacyBlocked => "privacy_blocked",
+            Self::None => "none",
+        }
+    }
+}
+
+pub(crate) fn classify_input_mode(raw_input: &str) -> &'static str {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        "zero_flag"
+    } else if matches!(trimmed, "?" | "？" | "!" | "！" | "~" | "～") {
+        "symbol_flag"
+    } else {
+        "text"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSessionContext {
+    pub source: ContextSource,
+    pub context_text: Option<String>,
+    pub selection_char_len: usize,
+    pub source_app: String,
+    pub source_title: String,
+    pub source_anchor: Option<String>,
+    pub open_latency_ms: u64,
+}
+
+impl CaptureSessionContext {
+    pub fn selection_text(&self) -> Option<&str> {
+        if self.source != ContextSource::L1Selection {
+            return None;
+        }
+        self.context_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+impl Default for CaptureSessionContext {
+    fn default() -> Self {
+        Self {
+            source: ContextSource::None,
+            context_text: None,
+            selection_char_len: 0,
+            source_app: String::new(),
+            source_title: String::new(),
+            source_anchor: None,
+            open_latency_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureOpenedPayload {
+    pub context: CaptureSessionContext,
+    pub selection_preview_space: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerspectiveKind {
+    Mechanism,
+    Challenge,
+    History,
+    Mvp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerspectiveModule {
+    pub kind: PerspectiveKind,
+    pub label: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisOutput {
+    pub restored_question: String,
+    pub hook_sentence: String,
+    pub core_insights: Vec<String>,
+    pub modules: Vec<PerspectiveModule>,
+    pub topic_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewCardItem {
+    pub id: i64,
+    pub uuid: String,
+    pub raw_input: String,
+    pub user_note: Option<String>,
+    pub context_source: String,
+    pub context_text: Option<String>,
+    pub source_app: String,
+    pub source_title: String,
+    pub source_anchor: Option<String>,
+    pub created_at: i64,
+    pub analyzed_at: Option<i64>,
+    pub reviewed_at: Option<i64>,
+    pub restored_question: String,
+    pub hook_sentence: String,
+    pub core_insights: Vec<String>,
+    pub modules: Vec<PerspectiveModule>,
+    pub topic_tags: Vec<String>,
+    pub model_used: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeaconRecordItem {
+    pub id: i64,
+    pub uuid: String,
+    pub status: String,
+    pub discard_reason: Option<String>,
+    pub raw_input: String,
+    pub user_note: Option<String>,
+    pub context_source: String,
+    pub context_text: Option<String>,
+    pub source_app: String,
+    pub source_title: String,
+    pub source_anchor: Option<String>,
+    pub created_at: i64,
+    pub analyzed_at: Option<i64>,
+    pub reviewed_at: Option<i64>,
+    pub restored_question: Option<String>,
+    pub hook_sentence: Option<String>,
+    pub core_insights: Vec<String>,
+    pub modules: Vec<PerspectiveModule>,
+    pub topic_tags: Vec<String>,
+    pub model_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeVisualState {
+    Idle,
+    Locked,
+    Revealed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeStatePayload {
+    pub visual_state: EdgeVisualState,
+    pub ready_count: usize,
+    pub estimated_minutes: usize,
+    pub capture_paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeWindow {
+    pub start: String,
+    pub end: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportMode {
+    SingleFile,
+    WeeklyAppend,
+}
+
+fn default_edge_anchor_y_ratio() -> f64 {
+    0.50
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RevealMode {
+    FixedWindow,
+    AfterCapture,
+    Immediate,
+}
+
+fn default_reveal_delay_hours() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub theme: ThemeMode,
+    pub reveal_windows: Vec<TimeWindow>,
+    pub always_reveal: bool,
+    #[serde(default)]
+    pub reveal_mode: Option<RevealMode>,
+    #[serde(default = "default_reveal_delay_hours")]
+    pub reveal_delay_hours: u32,
+    pub llm_base_url: String,
+    pub llm_model: String,
+    pub export_dir: String,
+    pub export_mode: ExportMode,
+    pub escape_target_url: String,
+    pub privacy_blacklist_apps: Vec<String>,
+    pub privacy_blacklist_titles: Vec<String>,
+    pub capture_paused: bool,
+    #[serde(default = "default_edge_anchor_y_ratio")]
+    pub edge_anchor_y_ratio: f64,
+}
+
+impl AppSettings {
+    pub fn effective_reveal_mode(&self) -> RevealMode {
+        match self.reveal_mode {
+            Some(mode) => mode,
+            None if self.always_reveal => RevealMode::Immediate,
+            None => RevealMode::FixedWindow,
+        }
+    }
+
+    pub fn with_default_export_dir(export_dir: String) -> Self {
+        Self {
+            theme: ThemeMode::System,
+            reveal_windows: vec![
+                TimeWindow {
+                    start: "12:00".to_string(),
+                    end: "13:30".to_string(),
+                },
+                TimeWindow {
+                    start: "18:00".to_string(),
+                    end: "23:00".to_string(),
+                },
+            ],
+            always_reveal: false,
+            reveal_mode: Some(RevealMode::FixedWindow),
+            reveal_delay_hours: default_reveal_delay_hours(),
+            llm_base_url: "https://api.deepseek.com/v1".to_string(),
+            llm_model: "deepseek-flash".to_string(),
+            export_dir,
+            export_mode: ExportMode::SingleFile,
+            escape_target_url: "https://chatgpt.com/?q={encoded_prompt}".to_string(),
+            privacy_blacklist_apps: vec![
+                "1password.exe".to_string(),
+                "bitwarden.exe".to_string(),
+                "keepass.exe".to_string(),
+                "keepassxc.exe".to_string(),
+                "enpass.exe".to_string(),
+            ],
+            privacy_blacklist_titles: vec![
+                "隐私".to_string(),
+                "无痕".to_string(),
+                "inprivate".to_string(),
+                "incognito".to_string(),
+                "password".to_string(),
+                "vault".to_string(),
+            ],
+            capture_paused: false,
+            edge_anchor_y_ratio: default_edge_anchor_y_ratio(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureDragState {
+    pub docked_to_edge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeyStatus {
+    pub configured: bool,
+    pub masked_tail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySummary {
+    pub total_captured: usize,
+    pub queued_count: usize,
+    pub ready_count: usize,
+    pub expired_count: usize,
+    pub failed_count: usize,
+    pub exported_count: usize,
+    pub archived_count: usize,
+    pub escalated_count: usize,
+    pub avg_capture_duration_ms: u64,
+    pub p95_open_latency_ms: u64,
+    pub l1_capture_rate_pct: f64,
+    pub escape_rate_pct: f64,
+    pub escape_rate_alert: bool,
+    pub context_drift_rate_pct: f64,
+    pub export_conversion_rate_pct: f64,
+    pub total_tokens: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscardReason {
+    LowValue,
+    ContextDrift,
+}
+
+impl DiscardReason {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Self::LowValue => "low_value",
+            Self::ContextDrift => "context_drift",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewTab {
+    Review,
+    Records,
+    Telemetry,
+    Settings,
+}
+
+impl ReviewTab {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Records => "records",
+            Self::Telemetry => "telemetry",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EscapeResult {
+    pub used_url_param: bool,
+    pub target_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedBeacon {
+    pub id: i64,
+    pub raw_input: String,
+    pub input_mode: String,
+    pub context_source: String,
+    pub context_text: Option<String>,
+    pub user_hint: Option<String>,
+}
