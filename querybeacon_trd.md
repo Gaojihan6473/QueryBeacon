@@ -313,7 +313,11 @@ stateDiagram-v2
 按“投入产出比（ROI）最高、技术风险后置隔离、每个版本有明确晋级门槛”原则，将整体研发严格拆分为 **3 个可独立交付验证的阶段**（与 [querybeacon_prd.md](querybeacon_prd.md) 第 6 节完全对齐）：
 
 ### `v0.1`：极速可自用 MVP（3–5 天上手，验证闭环骨架）
-* **Windows 预发布交付：** 本机开发用 `pnpm build:desktop` 更新桌面快捷方式指向的可执行文件。对外发包在 Windows 上从发布标签对应的源码执行 `pnpm tauri build`，按 `tauri.conf.json` 的 NSIS 目标生成 x64 安装包。GitHub 公开主仓库 `QueryBeacon` 同时托管源码和 Releases，预发布附件包含本次构建的安装包及其 SHA-256 校验文件。发布前核对安装包内的可执行文件与本次 Release 构建一致，并通过 `QB_SMOKE_EXE` 将 `pnpm test:smoke` 指向该可执行文件，仍使用隔离的测试数据。在目标 Windows 版本上验证下载、安装和首次使用。[项目发布页](https://github.com/Gaojihan6473/QueryBeacon/releases)
+* **Windows 预发布交付**
+  * 本机开发用 `pnpm build:desktop` 更新桌面快捷方式指向的可执行文件。向 GitHub 同步时，确认远端目标分支包含本次提交。应用代码或发布配置有变更时，对齐 Git 标签、应用版本和安装包文件名。在 Windows 从该发布提交运行 `pnpm tauri build`，取本次生成的 x64 NSIS 安装包。
+  * Tauri 下载打包工具超时时，通过 `gh` 获取当前 Tauri 版本要求的官方 NSIS 工具和插件，并核对 Tauri 源码中的校验值。可通过 `bundle.useLocalToolsDir` 使用 `src-tauri/target/.tauri/` 缓存，再用 `pnpm tauri bundle --bundles nsis` 打包已构建的 Release。受限环境无法运行 NSIS 或连接本机 WebView2 CDP 时，在 Windows 本机环境执行相应步骤。
+  * 从安装包提取 `querybeacon.exe`，核对 Windows 文件版本和 SHA-256。包内程序须与本次桌面 Release 构建一致。设置 `QB_SMOKE_EXE` 后对包内程序运行 `pnpm test:smoke`。捕获窗用确定的测试选区和初始尺寸验证预览及移除流程，避免受当前桌面选区和焦点干扰。在目标 Windows 版本上验证安装和首次使用。
+  * 用 `gh` 在主仓库创建对应标签的预发布，上传安装包和 `SHA256SUMS.txt`。先核对远端附件与本次测试文件的 SHA-256，再公开发布。发布后核对匿名下载的 SHA-256 和 README 下载入口。[项目发布页](https://github.com/Gaojihan6473/QueryBeacon/releases)
 * **纳入范围（高 ROI 核心）：**
   * **完整双入口 + 自动收起与焦点归还：** `beacon-capture` 预热输入窗 + **全局右 `Alt` 双击**（`WH_KEYBOARD_LL`）+ **主屏右缘停靠小块点击展开**（25Hz `GetCursorPos` 悬停微探与穿透切换，绝不因悬停自动展开）+ **展开后 10 秒无操作自动收起** + `SetForegroundWindow` 归还焦点；
   * **极简护心流：** **亮光闸门**（固定时段或记录后延迟，均通过右缘小块汇总提示，并兼容整理完成即提醒）；

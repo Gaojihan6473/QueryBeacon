@@ -20,6 +20,7 @@
   - 用户日常通过桌面快捷方式（指向 `src-tauri/target/release/querybeacon.exe`）启动应用；**每次代码改动并通过门禁后，必须先结束旧 `querybeacon.exe` 进程再运行 `pnpm build:desktop`（即 `pnpm tauri build --no-bundle`）同步更新 Release 可执行文件**，**严禁裸跑 `cargo build --release`**（否则缺少生产资源协议，双击桌面快捷方式会报 `127.0.0.1 拒绝连接`）。
   - **交付前真机冒烟门禁：** 涉及窗口生命周期、IPC 或核心 UI 改动时，`pnpm build:desktop` 后必须运行 `pnpm test:smoke`（隔离数据目录启动真实 Release 并经 WebView2 CDP 断言无死锁、无白屏、零 Console/JS 异常），全部通过后方可交付。
   - 更新图标时，所有多分辨率 ICO 帧须统一由 ≥768px 完整母版导出并逐帧反解视觉验收，更新桌面快捷方式时须使用新版本 `.ico` 路径以绕过 Windows 图标缓存。
+- **同步到 GitHub 时交付当前版本。** 优先用 GitHub CLI（`gh`），核对远端目标分支包含本次交付提交。应用代码或发布配置有变更时，从本次提交重新构建并发布对应版本的 Windows 安装包。上传前校验包内 EXE 版本及 SHA-256 并跑真机冒烟。发布后验证公开下载的 SHA-256 和首页入口。只有文档改动时同步源码即可。打包与验证命令见 [TRD](querybeacon_trd.md) 的「Windows 预发布交付」。
 
 ## 3. 三级权限边界（Always / Ask First / Never）
 - **Always（必须做）：**
