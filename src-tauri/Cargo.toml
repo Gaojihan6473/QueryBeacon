@@ -1,6 +1,6 @@
 [package]
 name = "querybeacon"
-version = "0.1.0"
+version = "0.1.1"
 description = "认知信标 (QueryBeacon) - 发散型疑问捕获与异步消化工具"
 authors = ["QueryBeacon"]
 edition = "2021"

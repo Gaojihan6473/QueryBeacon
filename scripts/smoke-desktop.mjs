@@ -299,7 +299,8 @@ async function run() {
     await capture.screenshot("smoke_capture.png");
     console.log("[smoke] Capture bubble opened cleanly with top-right main panel icon.");
 
-    // 注入已知的捕获事件，避免测试依赖当时的前台应用和选区。
+    // 注入已知的捕获事件，并隔离外部窗口的焦点变化。
+    await capture.send("Emulation.setFocusEmulationEnabled", { enabled: true });
     const showCaptureContext = (context, selectionPreviewSpace = 0) => capture.evalJson(`window.__TAURI_INTERNALS__.invoke("plugin:event|emit_to", ${JSON.stringify({
       target: { kind: "AnyLabel", label: "beacon-capture" },
       event: "beacon:capture-opened",
@@ -312,9 +313,16 @@ async function run() {
         selectionPreviewSpace,
       },
     })})`);
+    const captureCardHeight = 106;
+    const captureWindowPadding = 24 + 32;
+    const resizeCapture = (cardHeight) => capture.evalJson(`window.__TAURI_INTERNALS__.invoke('resize_capture_window', { cardHeight: ${cardHeight} })`);
+    // 真实入口可能已经捕获到了桌面选区，先将原生窗口恢复到无选区的高度。
+    await resizeCapture(captureCardHeight);
     await showCaptureContext({});
     await waitFor(
-      () => capture.evalJson(`document.body.innerText.includes("本地来源 · 示例窗口") &&
+      () => capture.evalJson(`Boolean(document.querySelector('.qb-bubble-open')) &&
+        Math.abs(innerHeight - ${captureCardHeight + captureWindowPadding}) <= 2 &&
+        document.body.innerText.includes("本地来源 · 示例窗口") &&
         !document.querySelector('button[aria-controls="capture-selection-preview"]') &&
         document.querySelector('button[aria-label="存入队列"]').disabled`),
       { timeoutMs: 3_000, label: "window source stays local and cannot be submitted without input" },
@@ -324,7 +332,7 @@ async function run() {
     // Match the initial native dimensions for a capture with selected text.
     const selectionPreviewSpace = 104;
     const originalHeight = await capture.evalJson(`innerHeight`);
-    await capture.evalJson(`window.__TAURI_INTERNALS__.invoke('resize_capture_window', { cardHeight: ${106 + selectionPreviewSpace} })`);
+    await resizeCapture(captureCardHeight + selectionPreviewSpace);
     await waitFor(() => capture.evalJson(`innerHeight >= ${originalHeight + selectionPreviewSpace - 2}`), {
       timeoutMs: 3_000, label: "selection capture viewport is already tall enough before expansion",
     });
