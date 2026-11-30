@@ -1,7 +1,7 @@
 # 认知信标（QueryBeacon）`v0.1` 视觉与界面设计规范
 
 > **文档定位：** 定义 `v0.1` MVP 阶段的色彩系统（Design Tokens）、字体字阶、三窗口精确尺寸与布局线框，以及动效预算。
-> **关联基准：** 严格对齐 [querybeacon_prd.md](file:///e:/AI/QueryBeacon/querybeacon_prd.md)（PRD v2.2）与 [querybeacon_trd.md](file:///e:/AI/QueryBeacon/querybeacon_trd.md)（TRD v1.1）的 `v0.1` 范围边界——**用低成本、高审美的排版与材质实现 85 分高级感，高耗时跨窗动效统一留给 `v0.3`**。
+> **关联基准：** 严格对齐 [querybeacon_prd.md](querybeacon_prd.md)（PRD v2.2）与 [querybeacon_trd.md](querybeacon_trd.md)（TRD v1.1）的 `v0.1` 范围边界——**用低成本、高审美的排版与材质实现 85 分高级感，高耗时跨窗动效统一留给 `v0.3`**。
 
 ---
 

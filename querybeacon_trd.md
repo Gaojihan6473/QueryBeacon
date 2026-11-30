@@ -1,6 +1,6 @@
 # 认知信标（QueryBeacon）技术需求文档（TRD v1.1）
 
-> **文档定位：** 对应 [querybeacon_prd.md](file:///e:/AI/QueryBeacon/querybeacon_prd.md)（PRD v2.2）的完整技术架构与工程落地蓝图，涵盖技术选型、系统架构、Windows 底层难题解法、数据模型、非功能性红线及 `v0.1 / v0.2 / v0.3` 分期裁剪策略。
+> **文档定位：** 对应 [querybeacon_prd.md](querybeacon_prd.md)（PRD v2.2）的完整技术架构与工程落地蓝图，涵盖技术选型、系统架构、Windows 底层难题解法、数据模型、非功能性红线及 `v0.1 / v0.2 / v0.3` 分期裁剪策略。
 > **适用平台：** `v0.1 / v0.2` 聚焦 **Windows 10（19041+）/ Windows 11 x64** 桌面端；所有技术设计遵循 **Local-First（本地优先）、KISS（克制简单）、零后台隐私侵入** 原则。
 
 ---
@@ -310,10 +310,10 @@ stateDiagram-v2
 
 ## 7. 务实分期研发路线图（`v0.1` → `v0.3` 减法落地）
 
-按“投入产出比（ROI）最高、技术风险后置隔离、每个版本有明确晋级门槛”原则，将整体研发严格拆分为 **3 个可独立交付验证的阶段**（与 [querybeacon_prd.md](file:///e:/AI/QueryBeacon/querybeacon_prd.md) 第 6 节完全对齐）：
+按“投入产出比（ROI）最高、技术风险后置隔离、每个版本有明确晋级门槛”原则，将整体研发严格拆分为 **3 个可独立交付验证的阶段**（与 [querybeacon_prd.md](querybeacon_prd.md) 第 6 节完全对齐）：
 
 ### `v0.1`：极速可自用 MVP（3–5 天上手，验证闭环骨架）
-* **Windows 预发布交付：** 本机开发用 `pnpm build:desktop` 更新桌面快捷方式指向的可执行文件。对外发包在 Windows 上执行 `pnpm tauri build`，按 `tauri.conf.json` 的 NSIS 目标生成 x64 安装包。GitHub 公开下载仓库放使用说明、安装包和演示视频，应用源码保留在私有工作区。可通过 `QB_SMOKE_EXE` 将 `pnpm test:smoke` 指向安装目录中的可执行文件，仍使用隔离的测试数据。交付前验证 Release 冒烟，并在目标 Windows 版本上验证下载、安装和首次使用。
+* **Windows 预发布交付：** 本机开发用 `pnpm build:desktop` 更新桌面快捷方式指向的可执行文件。对外发包在 Windows 上执行 `pnpm tauri build`，按 `tauri.conf.json` 的 NSIS 目标生成 x64 安装包。GitHub 公开主仓库 `QueryBeacon` 同时托管源码和 Releases。`v0.1.0` 预发布提供安装包、演示视频和 SHA-256 校验文件。可通过 `QB_SMOKE_EXE` 将 `pnpm test:smoke` 指向安装目录中的可执行文件，仍使用隔离的测试数据。交付前验证 Release 冒烟，并在目标 Windows 版本上验证下载、安装和首次使用。[项目发布页](https://github.com/Gaojihan6473/QueryBeacon/releases)
 * **纳入范围（高 ROI 核心）：**
   * **完整双入口 + 自动收起与焦点归还：** `beacon-capture` 预热输入窗 + **全局右 `Alt` 双击**（`WH_KEYBOARD_LL`）+ **主屏右缘停靠小块点击展开**（25Hz `GetCursorPos` 悬停微探与穿透切换，绝不因悬停自动展开）+ **展开后 10 秒无操作自动收起** + `SetForegroundWindow` 归还焦点；
   * **极简护心流：** **亮光闸门**（固定时段或记录后延迟，均通过右缘小块汇总提示，并兼容整理完成即提醒）；

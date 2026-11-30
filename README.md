@@ -4,7 +4,7 @@
 
 ## 下载与安装
 
-支持 Windows 10（19041 或更新版本）和 Windows 11 的 x64 电脑。在 GitHub 的 **Releases** 打开 `v0.1.0` 预发布，下载 **Assets** 中的 `*-setup.exe` 并运行。首次安装时，如果电脑缺少 WebView2，安装程序会尝试联网下载。**Assets** 中也有一段带中文字幕和旁白的演示视频。
+支持 Windows 10（19041 或更新版本）和 Windows 11 的 x64 电脑。在本仓库的发布页打开 Windows 试用版，下载 **Assets** 中的 `*-setup.exe` 并运行。首次安装时，如果电脑缺少 WebView2，安装程序会尝试联网下载。**Assets** 中也有一段带中文字幕和旁白的演示视频。[查看 QueryBeacon 发布与下载](https://github.com/Gaojihan6473/QueryBeacon/releases)
 
 ## 记录第一条疑问
 

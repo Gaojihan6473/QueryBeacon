@@ -1,6 +1,6 @@
 # 认知信标（QueryBeacon）产品核心理念与设计哲学
 
-> **文档定位：** 本项目的第一性原理与最高设计宪章。用于统一 [querybeacon_prd.md](file:///e:/AI/QueryBeacon/querybeacon_prd.md)（功能与体验）和 [querybeacon_trd.md](file:///e:/AI/QueryBeacon/querybeacon_trd.md)（架构与实现）背后的底层逻辑，并作为后续每一轮功能取舍与交互评审的判断标尺。
+> **文档定位：** 本项目的第一性原理与最高设计宪章。用于统一 [querybeacon_prd.md](querybeacon_prd.md)（功能与体验）和 [querybeacon_trd.md](querybeacon_trd.md)（架构与实现）背后的底层逻辑，并作为后续每一轮功能取舍与交互评审的判断标尺。
 
 ---
 
