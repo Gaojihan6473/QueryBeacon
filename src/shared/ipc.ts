@@ -70,6 +70,9 @@ export const ipc = {
   listAllRecords: (): Promise<BeaconRecordItem[]> =>
     invoke<BeaconRecordItem[]>("list_all_records"),
 
+  saveBeaconText: (beaconId: number, rawInput: string): Promise<string> =>
+    invoke<string>("save_beacon_text", { beaconId, rawInput }),
+
   saveUserNote: (beaconId: number, userNote: string): Promise<string | null> =>
     invoke<string | null>("save_user_note", { beaconId, userNote }),
 

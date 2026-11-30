@@ -384,6 +384,18 @@ impl Database {
         Ok(next_status.to_string())
     }
 
+    pub fn update_beacon_text(&self, beacon_id: i64, raw_input: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let affected = conn.execute(
+            "UPDATE beacons SET raw_input = ?1, input_mode = ?2 WHERE id = ?3",
+            params![raw_input, classify_input_mode(raw_input), beacon_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn update_user_note(
         &self,
         beacon_id: i64,

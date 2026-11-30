@@ -1,6 +1,7 @@
 import { Check, Code2, Eye } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getNoteLines, NoteMarkdownPreview, type NoteLine } from "./NoteMarkdownPreview";
+import { useAutosavedText } from "./useAutosavedText";
 
 const placeholder = "写下你的想法、反驳或延伸（支持 Markdown，存笔记时自动带上）…";
 
@@ -18,15 +19,10 @@ export function MarkdownNoteEditor({
   onSave: (value: string) => Promise<void>;
   onOpenLink: (url: string) => void;
 }) {
-  const [draft, setDraft] = useState(value);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const { draft, saveState, updateDraft, flush, beginComposition, endComposition } =
+    useAutosavedText(value, onSave);
   const [sourceMode, setSourceMode] = useState(false);
   const [selection, setSelection] = useState<{ start: number; end: number } | null>(null);
-  const draftRef = useRef(value);
-  const requestedRef = useRef<string | null>(value);
-  const editedRef = useRef(false);
-  const timerRef = useRef<number>();
-  const saveRef = useRef(onSave);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const mirrorRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -34,37 +30,6 @@ export function MarkdownNoteEditor({
   const firstLine = sourceMode ? 0 : lineAt(lines, selection?.start ?? -1);
   const lastLine = sourceMode ? lines.length - 1 : lineAt(lines, selection?.end ?? -1);
   const showSource = firstLine !== -1;
-
-  useLayoutEffect(() => {
-    saveRef.current = onSave;
-  }, [onSave]);
-
-  useEffect(() => {
-    if (!editedRef.current) {
-      draftRef.current = value;
-      requestedRef.current = value;
-      setDraft(value);
-    }
-  }, [value]);
-
-  const persist = useCallback((showStatus = true) => {
-    window.clearTimeout(timerRef.current);
-    const next = draftRef.current;
-    if (next === requestedRef.current) return;
-    requestedRef.current = next;
-    if (showStatus) setSaveState("saving");
-    void saveRef.current(next).then(
-      () => {
-        if (showStatus && draftRef.current === next) setSaveState("saved");
-      },
-      () => {
-        if (requestedRef.current === next) requestedRef.current = null;
-        if (showStatus && draftRef.current === next) setSaveState("idle");
-      },
-    );
-  }, []);
-
-  useEffect(() => () => persist(false), [persist]);
 
   const readSelection = (editor: HTMLTextAreaElement) => {
     setSelection({ start: editor.selectionStart, end: editor.selectionEnd });
@@ -151,18 +116,14 @@ export function MarkdownNoteEditor({
             onFocus={(event) => readSelection(event.currentTarget)}
             onSelect={(event) => readSelection(event.currentTarget)}
             onChange={(event) => {
-              const next = event.currentTarget.value;
-              editedRef.current = true;
-              draftRef.current = next;
-              setDraft(next);
+              updateDraft(event.currentTarget.value);
               readSelection(event.currentTarget);
-              setSaveState("idle");
-              window.clearTimeout(timerRef.current);
-              timerRef.current = window.setTimeout(persist, 650);
             }}
+            onCompositionStart={beginComposition}
+            onCompositionEnd={(event) => endComposition(event.currentTarget.value)}
             onBlur={() => {
               setSelection(null);
-              persist();
+              flush();
             }}
           />
         </div>

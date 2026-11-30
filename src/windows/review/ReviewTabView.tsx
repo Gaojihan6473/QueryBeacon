@@ -39,6 +39,7 @@ interface ReviewTabViewProps {
   needsApiKey: boolean;
   onExport: () => void;
   onArchive: (reason: DiscardReason) => void;
+  onSaveBeaconText: (id: number, text: string) => Promise<void>;
   onSaveUserNote: (note: string) => Promise<void>;
   onReanalyzeWithHint: (hint: string) => Promise<void>;
   onEscapeCurrent: () => void;
@@ -69,6 +70,7 @@ export function ReviewTabView({
   needsApiKey,
   onExport,
   onArchive,
+  onSaveBeaconText,
   onSaveUserNote,
   onReanalyzeWithHint,
   onEscapeCurrent,
@@ -303,6 +305,7 @@ export function ReviewTabView({
                 <QuestionDetailContent
                   recordKey={currentCard.id}
                   rawInput={currentCard.rawInput}
+                  onSaveBeaconText={onSaveBeaconText}
                   userNote={currentCard.userNote}
                   restoredQuestion={currentCard.restoredQuestion}
                   hookSentence={currentCard.hookSentence}
@@ -371,11 +374,11 @@ export function ReviewTabView({
                 <button
                   type="button"
                   disabled={busyAction}
-                  title="忽略此条（移入「已忽略」，可在全部记录中找回或按 Ctrl+Z 撤销）"
+                  title="完成批阅，可在「全部记录」中回看或按 Ctrl+Z 撤销"
                   onClick={() => onArchive("low_value")}
                   className="qb-btn-secondary inline-flex h-[34px] min-w-[68px] cursor-pointer items-center justify-center rounded-[8px] px-4 text-[12.5px] font-medium"
                 >
-                  <span>忽略</span>
+                  <span>标为已阅</span>
                 </button>
 
                 <button
@@ -425,7 +428,7 @@ export function ReviewTabView({
             style={{ color: "var(--text-secondary)" }}
           >
             {totalInRun > 0
-              ? `沉淀笔记 ${sessionExported} 条 · 果断放下 ${sessionArchived} 个短暂念头，为当下守住了专注。所有记录随时可在「全部记录」中回看或恢复。`
+              ? `本次存为笔记 ${sessionExported} 条，标为已阅 ${sessionArchived} 条。所有记录随时可在「全部记录」中回看。`
               : queuedCount > 0
                 ? "你可以先继续手头工作，AI 整理完线索后会自动出现在这里，也可以先去「全部记录」查看刚记下的原话。"
                 : "专注当下主线，随时双击右 Alt 或点击右侧停靠小块卸下闪过的疑问、直觉或灵感；历史轨迹都会保存在「全部记录」中。"}

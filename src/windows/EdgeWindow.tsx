@@ -179,9 +179,7 @@ export function EdgeWindow() {
           className="inline-block h-1.5 w-1.5 rounded-full"
           style={{ backgroundColor: "var(--dock-orb)" }}
         />
-        <span>
-          {edgeState.readyCount} 条待批阅 · 约 {Math.max(1, edgeState.estimatedMinutes)} 分钟
-        </span>
+        <span>{edgeState.readyCount} 条待批阅</span>
       </button>
 
       {/* 右缘实心半环闸门耳片（完整 Q 徽章半嵌右缘，悬停完整滑出；左/上/下严格 10px 等距） */}

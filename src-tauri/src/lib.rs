@@ -25,6 +25,15 @@ use tauri::{
 use tokio::sync::Notify;
 
 static SPLASH_HANDOFF_DONE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct CaptureRequest;
+
+impl Drop for CaptureRequest {
+    fn drop(&mut self) {
+        CAPTURE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 pub(crate) const EDGE_WIN_LOGICAL_W: f64 = 244.0;
 pub(crate) const EDGE_WIN_LOGICAL_H: f64 = 136.0;
@@ -142,19 +151,34 @@ pub(crate) fn trigger_capture(app: &AppHandle, state: &AppState) {
         }
         return;
     }
+    if CAPTURE_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let request = CaptureRequest;
 
-    let review_is_foreground = is_app_window_foreground(app, "beacon-review");
-    let mut ctx = if review_is_foreground {
-        // 用户正在主面板内主动呼出捕获窗：不强行将旧外部窗口拉回前台遮挡主面板
-        CaptureSessionContext::default()
-    } else {
-        focus::capture_prev_hwnd();
-        focus::clear_prev_hwnd_if_invalid();
-        let prev_raw = focus::current_prev_hwnd_raw();
+    if is_app_window_foreground(app, "beacon-review") {
+        show_capture(app, state, CaptureSessionContext::default(), start);
+        return;
+    }
 
-        // 若因点击右缘耳片导致 WebView2 短暂激活本进程，先在毫秒级恢复原外部前台窗口再抓 L1 选区
-        if prev_raw != 0 && focus::is_foreground_current_process() {
-            focus::restore_prev_hwnd();
+    focus::capture_prev_hwnd();
+    focus::clear_prev_hwnd_if_invalid();
+    let prev_raw = focus::current_prev_hwnd_raw();
+    let restoring_focus = prev_raw != 0 && focus::is_foreground_current_process();
+    if restoring_focus {
+        focus::restore_prev_hwnd();
+    }
+    #[cfg(windows)]
+    let clipboard_hwnd = app
+        .get_webview_window("beacon-capture")
+        .and_then(|window| window.hwnd().ok())
+        .map_or(0, |hwnd| hwnd.0 as isize);
+    #[cfg(not(windows))]
+    let clipboard_hwnd = 0;
+
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if restoring_focus {
             for _ in 0..5 {
                 if focus::is_window_foreground(prev_raw) {
                     break;
@@ -162,9 +186,23 @@ pub(crate) fn trigger_capture(app: &AppHandle, state: &AppState) {
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
         }
+        let ctx = os::context::l1_selection::capture_foreground_context(
+            prev_raw,
+            clipboard_hwnd,
+            &settings,
+        );
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _request = request;
+            let state = handle.state::<AppState>();
+            if !CAPTURE_PAUSED.load(Ordering::Acquire) {
+                show_capture(&handle, &state, ctx, start);
+            }
+        });
+    });
+}
 
-        os::context::l1_selection::capture_foreground_context(prev_raw, &settings)
-    };
+fn show_capture(app: &AppHandle, state: &AppState, mut ctx: CaptureSessionContext, start: Instant) {
     let latency = start.elapsed().as_millis() as u64;
     ctx.open_latency_ms = latency;
 
@@ -515,7 +553,7 @@ pub fn run() {
                         let app_clone = edge_app.clone();
                         let _ = edge_app.run_on_main_thread(move || match evt {
                             EdgeProbeEvent::HoverChanged(hovered) => {
-                                if hovered {
+                                if hovered && !CAPTURE_IN_FLIGHT.load(Ordering::Acquire) {
                                     // 鼠标悬停到右缘耳片瞬间即提前锁定外部活动窗口，避免点击耳片时丢失选区来源
                                     focus::capture_prev_hwnd();
                                 }
@@ -565,6 +603,7 @@ pub fn run() {
             commands::list_ready_beacons,
             commands::list_all_records,
             commands::save_user_note,
+            commands::save_beacon_text,
             commands::reanalyze_beacon_with_hint,
             commands::review_export_beacon,
             commands::review_archive_beacon,

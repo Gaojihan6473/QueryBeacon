@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::OnceLock;
 
@@ -6,6 +6,12 @@ pub static CAPTURE_PAUSED: AtomicBool = AtomicBool::new(false);
 
 const DOUBLE_TAP_WINDOW_MS: i64 = 300;
 const VK_RMENU_CODE: u32 = 0xA5;
+static PHYSICAL_COPY_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+pub(super) fn physical_copy_epoch() -> u32 {
+    PHYSICAL_COPY_EPOCH.load(Ordering::Relaxed)
+}
 
 /// 无锁原子状态机：仅在低级键盘钩子回调内执行，零 I/O、零内存分配。
 pub struct DoubleTapState {
@@ -64,8 +70,10 @@ unsafe extern "system" fn ll_keyboard_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_C;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WM_KEYDOWN, WM_KEYUP,
+        WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     if code >= 0 && !CAPTURE_PAUSED.load(Ordering::Acquire) {
@@ -73,6 +81,9 @@ unsafe extern "system" fn ll_keyboard_proc(
         let msg = wparam.0 as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if is_down && info.vkCode == u32::from(VK_C.0) && !info.flags.contains(LLKHF_INJECTED) {
+            PHYSICAL_COPY_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
         if HOOK_STATE.process_key(info.vkCode, is_down, is_up, info.time as i64) {
             if let Some(tx) = TRIGGER_TX.get() {
                 let _ = tx.try_send(());

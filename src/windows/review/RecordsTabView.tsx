@@ -42,6 +42,7 @@ interface RecordsTabViewProps {
   onRestoreToReady: (id: number) => Promise<void>;
   onRetryRecord: (id: number) => Promise<void>;
   onReanalyzeWithHint: (id: number, hint: string) => Promise<void>;
+  onSaveBeaconText: (id: number, text: string) => Promise<void>;
   onSaveUserNote: (id: number, note: string) => Promise<void>;
   onDeleteRecord: (id: number) => Promise<void>;
   onEscapeRecord: (id: number) => Promise<void>;
@@ -66,6 +67,7 @@ export function RecordsTabView({
   onRestoreToReady,
   onRetryRecord,
   onReanalyzeWithHint,
+  onSaveBeaconText,
   onSaveUserNote,
   onDeleteRecord,
   onEscapeRecord,
@@ -77,6 +79,7 @@ export function RecordsTabView({
   const [filter, setFilter] = useState<FilterKey>("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [editedTextId, setEditedTextId] = useState<number | null>(null);
   const [modulesExpanded, setModulesExpanded] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
@@ -125,7 +128,12 @@ export function RecordsTabView({
     });
   }, [filter, query, records]);
 
+  const editedSelection = selectedId !== null && selectedId === editedTextId
+    ? records.find((record) => record.id === selectedId && matchesFilter(record.status, filter))
+    : undefined;
+
   useEffect(() => {
+    if (editedSelection) return;
     if (filtered.length === 0) {
       setSelectedId(null);
       return;
@@ -133,17 +141,14 @@ export function RecordsTabView({
     if (selectedId === null || !filtered.some((r) => r.id === selectedId)) {
       setSelectedId(filtered[0].id);
     }
-  }, [filtered, selectedId]);
+  }, [editedSelection, filtered, selectedId]);
 
   useEffect(() => {
     setConfirmDeleteId(null);
     setModulesExpanded(false);
   }, [selectedId]);
 
-  const selected = useMemo(
-    () => filtered.find((r) => r.id === selectedId) ?? null,
-    [filtered, selectedId],
-  );
+  const selected = editedSelection ?? filtered.find((r) => r.id === selectedId) ?? null;
 
   // 常驻高频状态；“整理中 / 整理失败 / 已自动归档”按需出现，平时为 0 时不制造视觉噪音
   const filterChips = useMemo(() => {
@@ -151,7 +156,7 @@ export function RecordsTabView({
       { key: "all", label: "全部", count: counts.all },
       { key: "ready", label: "待批阅", count: counts.ready },
       { key: "exported", label: "已存笔记", count: counts.exported },
-      { key: "archived", label: "已忽略", count: counts.archived },
+      { key: "archived", label: STATUS_META.archived.label, count: counts.archived },
       { key: "escalated", label: "已问 AI", count: counts.escalated },
     ];
     if (counts.expired > 0 || filter === "expired") {
@@ -216,7 +221,10 @@ export function RecordsTabView({
             <input
               type="text"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setEditedTextId(null);
+                setQuery(e.target.value);
+              }}
               placeholder="搜索记过的问题、想法、批注或来源..."
               className="w-full border-0 bg-transparent text-[13px] outline-none select-text"
               style={{ color: "var(--text-primary)" }}
@@ -245,7 +253,10 @@ export function RecordsTabView({
               <button
                 key={chip.key}
                 type="button"
-                onClick={() => setFilter(chip.key)}
+                onClick={() => {
+                  setEditedTextId(null);
+                  setFilter(chip.key);
+                }}
                 className="qb-transition inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 px-2.5 py-1 text-[12px] font-medium"
                 style={{
                   backgroundColor: active
@@ -325,7 +336,10 @@ export function RecordsTabView({
                     <button
                       key={rec.id}
                       type="button"
-                      onClick={() => setSelectedId(rec.id)}
+                      onClick={() => {
+                        setEditedTextId(null);
+                        setSelectedId(rec.id);
+                      }}
                       className="qb-transition relative flex w-full cursor-pointer flex-col gap-1.5 rounded-[9px] border-0 px-3 py-2.5 text-left"
                       style={{
                         backgroundColor: active ? "var(--bg-subtle)" : "transparent",
@@ -374,6 +388,10 @@ export function RecordsTabView({
                     <QuestionDetailContent
                     recordKey={selected.id}
                     rawInput={selected.rawInput}
+                    onSaveBeaconText={(id, text) => {
+                      setEditedTextId(id);
+                      return onSaveBeaconText(id, text);
+                    }}
                     userNote={selected.userNote}
                     restoredQuestion={selected.restoredQuestion}
                     hookSentence={selected.hookSentence}
@@ -493,7 +511,7 @@ export function RecordsTabView({
                         }
                         className="qb-btn-secondary inline-flex cursor-pointer items-center gap-1 rounded-[7px] px-3 py-1.5 font-medium"
                       >
-                        <span>忽略</span>
+                        <span>标为已阅</span>
                       </button>
                     )}
 

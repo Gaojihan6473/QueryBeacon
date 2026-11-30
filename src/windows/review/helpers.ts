@@ -107,7 +107,7 @@ export const STATUS_META: Record<BeaconStatus, StatusMeta> = {
     label: "待批阅",
     color: "var(--accent-beacon)",
     bg: "var(--accent-beacon-glow)",
-    hint: "已整理好，等你决定存为笔记或忽略（暂时没想透可先留着，14 天后会自动归档）",
+    hint: "已整理好，可以存为笔记或标为已阅。暂时没想透的记录可留在待批阅，14 天后自动归档。",
   },
   expired: {
     label: "已自动归档",
@@ -128,10 +128,10 @@ export const STATUS_META: Record<BeaconStatus, StatusMeta> = {
     hint: "已写入本地 Markdown 笔记",
   },
   archived: {
-    label: "已忽略",
+    label: "已阅",
     color: "var(--text-muted)",
     bg: "var(--bg-subtle)",
-    hint: "已忽略，随时可恢复到待批阅",
+    hint: "已完成批阅，随时可恢复到待批阅",
   },
   escalated: {
     label: "已问 AI",

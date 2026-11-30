@@ -198,6 +198,28 @@ async function run() {
     return s;
   };
 
+  const withNativeSelection = async (doubleAlt, check) => {
+    const readyPath = path.join(tmpDir, doubleAlt ? "alt-fixture.ready" : "edge-fixture.ready");
+    const fixture = spawn("powershell.exe", [
+      "-NoProfile", "-STA", "-File", path.join(ROOT, "scripts", "smoke-l1-fixture.ps1"),
+      "-ReadyPath", readyPath, ...(doubleAlt ? ["-DoubleAlt"] : []),
+    ], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+    let fixtureError = "";
+    fixture.stderr.setEncoding("utf8");
+    fixture.stderr.on("data", (chunk) => { fixtureError += chunk; });
+    fixture.on("error", (error) => { fixtureError += error.message; });
+    try {
+      await waitFor(() => fs.existsSync(readyPath), {
+        timeoutMs: 9_000, label: "foreground native text selection fixture",
+      });
+      await check();
+    } catch (error) {
+      throw new Error(`${error.message}${fixtureError ? `\n${fixtureError}` : ""}`, { cause: error });
+    } finally {
+      fixture.kill();
+    }
+  };
+
   try {
     // 1. 等待基础常驻窗口就绪
     const { edgeTarget, captureTarget } = await waitFor(
@@ -280,7 +302,7 @@ async function run() {
         .run(deletedRecordText, now, now, now, deletedRecordNote);
       const ready = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source,
         source_app, source_title, status, created_at, analyzed_at, expires_at)
-        VALUES ('smoke-ignore-undo', '忽略提示冒烟测试记录', 'normal', 'None', '', '', 'ready', ?, ?, ?)`)
+        VALUES ('smoke-mark-read-undo', '已阅提示冒烟测试记录', 'normal', 'None', '', '', 'ready', ?, ?, ?)`)
         .run(now - 1000, now, now + 60_000);
       db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
         core_insights_json, modules_json, topic_tags_json, model_used, created_at)
@@ -290,8 +312,33 @@ async function run() {
       db.close();
     }
 
-    // 4. 呼出展开态捕获窗，校验右上角「打开主面板」图标存在并真实点击
-    await edge.evalJson(`window.__TAURI_INTERNALS__.invoke("open_capture_from_edge")`);
+    // 4. 从独立 Windows 文本控件读取真实选区，覆盖两个生产入口。
+    const verifyNativeSelection = (label) => waitFor(
+      () => capture.evalJson(`(() => {
+        const preview = document.getElementById('capture-selection-preview');
+        return Boolean(document.querySelector('.qb-bubble-open') &&
+          document.querySelector('button[aria-controls="capture-selection-preview"]') &&
+          preview?.textContent.includes('QueryBeacon native selection 49037'));
+      })()`),
+      { timeoutMs: 5_000, label },
+    );
+    await withNativeSelection(true, async () => {
+      await verifyNativeSelection("native selection via the right Alt hook");
+      await capture.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Escape', bubbles: true, cancelable: true,
+      }))`);
+      await waitFor(() => capture.evalJson(`!document.querySelector('.qb-bubble-open, .qb-bubble-closing')`), {
+        timeoutMs: 3_000, label: "capture closes after native Alt test",
+      });
+      await sleep(200);
+    });
+    await withNativeSelection(false, async () => {
+      await edge.evalJson(`window.__TAURI_INTERNALS__.invoke("open_capture_from_edge")`);
+      await verifyNativeSelection("native selection via the edge command");
+    });
+    console.log("[smoke] Native text selection passed through both capture entry points.");
+
+    // 展开态捕获窗的右上角仍应提供主面板入口。
     let captureState;
     await waitFor(
       async () => {
@@ -477,10 +524,36 @@ async function run() {
       { timeoutMs: 3_000, label: "Review tab content" },
     );
     await review.screenshot("smoke_review.png");
-    await clickButtonByText("忽略", true);
-    await waitForUndoFade("已忽略");
+    const reviewEditText = "在待批阅更新的正文";
+    const recordsEditText = "在全部记录更新的正文";
+    const bodyEditor = `document.querySelector('textarea[aria-label="记录正文"]')`;
+    const editBeaconText = async (text) => {
+      await review.evalJson(`(() => {
+        const editor = ${bodyEditor};
+        editor.focus();
+        editor.select();
+      })()`);
+      await review.send("Input.insertText", { text });
+    };
+    const waitForBeaconText = (text, listed = true) => waitFor(
+      () => review.evalJson(`${bodyEditor}?.value === ${JSON.stringify(text)} &&
+        Array.from(document.querySelectorAll('aside button')).some((button) =>
+          button.textContent.includes(${JSON.stringify(text)})) === ${listed}`),
+      { timeoutMs: 3_000, label: `record detail and search results reflect "${text}"` },
+    );
+    await waitForBeaconText("已阅提示冒烟测试记录");
+    await editBeaconText(reviewEditText);
+    await waitForBeaconText(reviewEditText);
+    await waitFor(() => review.evalJson(`document.activeElement === ${bodyEditor} &&
+      document.querySelector('[role="status"]')?.textContent === '正文已自动保存'`),
+    { timeoutMs: 3_000, label: "typing pause autosaves without leaving the editor" });
+    await review.screenshot("smoke_review_text_edit.png");
+    await review.evalJson(`${bodyEditor}.blur()`);
+
+    await clickButtonByText("标为已阅", true);
+    await waitForUndoFade("已阅");
     await waitFor(() => review.evalJson(`!document.querySelector('.qb-undo-toast')`), {
-      timeoutMs: 1_000, label: "ignore undo disappears after fading",
+      timeoutMs: 1_000, label: "mark-as-read undo disappears after fading",
     });
 
     await clickButtonByText("全部记录");
@@ -492,10 +565,40 @@ async function run() {
       { timeoutMs: 3_000, label: "Records tab search bar" },
     );
     await review.screenshot("smoke_records.png");
+    const recordsSearch = `document.querySelector('input[placeholder*="搜索记过的问题"]')`;
+    await review.evalJson(`${recordsSearch}.focus()`);
+    await review.send("Input.insertText", { text: reviewEditText });
+    await waitForBeaconText(reviewEditText);
+    await editBeaconText(recordsEditText);
+    await review.evalJson(`${bodyEditor}.blur()`);
+    await clickButtonByText("存为笔记", true);
+    await waitForBeaconText(recordsEditText, false);
+    const exportDir = path.join(tmpDir, "export");
+    await waitFor(
+      () => fs.readdirSync(exportDir).some((file) =>
+        file.endsWith(".md") &&
+        fs.readFileSync(path.join(exportDir, file), "utf8").includes(`# ${recordsEditText}\n`)),
+      { timeoutMs: 3_000, label: "Markdown export uses the edited record text" },
+    );
+    await review.evalJson(`(() => {
+      const search = ${recordsSearch};
+      search.focus();
+      search.select();
+    })()`);
+    await review.send("Input.insertText", { text: recordsEditText });
+    await waitForBeaconText(recordsEditText);
+    console.log("[smoke] Inline autosave, search after editing and Markdown export verified.");
+    await review.evalJson(`(() => {
+      const search = ${recordsSearch};
+      search.focus();
+      search.select();
+    })()`);
+    await review.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", windowsVirtualKeyCode: 8 });
+    await review.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", windowsVirtualKeyCode: 8 });
 
     const isRestoredRecordVisible = () => review.evalJson(`
       document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
-      document.querySelector('textarea')?.value === ${JSON.stringify(deletedRecordNote)} &&
+      document.querySelector('textarea[aria-label="Markdown 批注"]')?.value === ${JSON.stringify(deletedRecordNote)} &&
       Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('恢复到待批阅'))
     `);
     const verifyRestoredRecord = async (label) => {

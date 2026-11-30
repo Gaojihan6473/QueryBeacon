@@ -19,7 +19,7 @@ import type {
   TelemetrySummary,
   ThemeMode,
 } from "../shared/types";
-import { getEscapeTargetName, isLocalLlmUrl } from "./review/helpers";
+import { getEscapeTargetName, isLocalLlmUrl, STATUS_META } from "./review/helpers";
 import { RecordsTabView } from "./review/RecordsTabView";
 import { ReviewTabView } from "./review/ReviewTabView";
 import { SettingsTabView, type SettingsSection } from "./review/SettingsTabView";
@@ -131,7 +131,7 @@ export function ReviewWindow() {
   const toastTimerRef = useRef<number | null>(null);
   const deleteActionPending = useRef(false);
   const refreshSequence = useRef(0);
-  const pendingNoteSaves = useRef(new Map<number, Promise<void>>());
+  const pendingRecordSaves = useRef(new Map<number, Promise<void>>());
 
   const showToast = useCallback(
     (
@@ -331,20 +331,11 @@ export function ReviewWindow() {
     }
   }, [busyAction, lastUndoTarget, refreshData, showToast]);
 
-  const handleSaveUserNote = useCallback(
-    (beaconId: number, note: string) => {
-      const saves = pendingNoteSaves.current;
+  const queueRecordSave = useCallback(
+    (beaconId: number, save: () => Promise<void>) => {
+      const saves = pendingRecordSaves.current;
       const previous = saves.get(beaconId) ?? Promise.resolve();
-      const pending = previous.catch(() => undefined).then(async () => {
-        try {
-          const saved = await ipc.saveUserNote(beaconId, note);
-          setCards((prev) => prev.map((c) => (c.id === beaconId ? { ...c, userNote: saved } : c)));
-          setRecords((prev) => prev.map((r) => (r.id === beaconId ? { ...r, userNote: saved } : r)));
-        } catch (err) {
-          showToast(`保存批注失败：${String(err)}`);
-          throw err;
-        }
-      });
+      const pending = previous.catch(() => undefined).then(save);
       saves.set(beaconId, pending);
       const clear = () => {
         if (saves.get(beaconId) === pending) saves.delete(beaconId);
@@ -352,14 +343,50 @@ export function ReviewWindow() {
       void pending.then(clear, clear);
       return pending;
     },
-    [showToast],
+    [],
   );
+
+  const handleSaveUserNote = useCallback(
+    (beaconId: number, note: string) => queueRecordSave(beaconId, async () => {
+      try {
+        const saved = await ipc.saveUserNote(beaconId, note);
+        setCards((prev) => prev.map((c) => (c.id === beaconId ? { ...c, userNote: saved } : c)));
+        setRecords((prev) => prev.map((r) => (r.id === beaconId ? { ...r, userNote: saved } : r)));
+      } catch (err) {
+        showToast(`保存批注失败：${String(err)}`);
+        throw err;
+      }
+    }),
+    [queueRecordSave, showToast],
+  );
+
+  const handleSaveBeaconText = useCallback(
+    (beaconId: number, text: string) => queueRecordSave(beaconId, async () => {
+      try {
+        const rawInput = await ipc.saveBeaconText(beaconId, text);
+        setCards((prev) => prev.map((card) => (card.id === beaconId ? { ...card, rawInput } : card)));
+        setRecords((prev) => prev.map((record) => (record.id === beaconId ? { ...record, rawInput } : record)));
+        void refreshData(true);
+      } catch (err) {
+        showToast(`保存正文失败：${String(err)}`);
+        throw err;
+      }
+    }),
+    [queueRecordSave, refreshData, showToast],
+  );
+
+  const handleCloseReview = useCallback(async () => {
+    if (document.activeElement instanceof HTMLTextAreaElement) document.activeElement.blur();
+    const results = await Promise.allSettled(pendingRecordSaves.current.values());
+    if (results.some((result) => result.status === "rejected")) return;
+    await ipc.closeReviewWindow();
+  }, []);
 
   const handleDeleteRecord = useCallback(async (id: number) => {
     if (deleteActionPending.current) return;
     deleteActionPending.current = true;
     try {
-      await pendingNoteSaves.current.get(id);
+      await pendingRecordSaves.current.get(id);
       const durationMs = await ipc.deleteBeacon(id);
       setToast(null);
       setDeleteUndo({ id, expiresAt: performance.now() + durationMs });
@@ -395,6 +422,7 @@ export function ReviewWindow() {
   const handleReanalyzeWithHint = useCallback(
     async (beaconId: number, hint: string, fromReview = false) => {
       try {
+        await pendingRecordSaves.current.get(beaconId);
         await ipc.reanalyzeBeaconWithHint(beaconId, hint);
         if (fromReview) {
           removeCardAndAdvance(beaconId);
@@ -413,7 +441,7 @@ export function ReviewWindow() {
     setBusyAction(true);
     const targetId = currentCard.id;
     try {
-      await pendingNoteSaves.current.get(targetId);
+      await pendingRecordSaves.current.get(targetId);
       const res = await ipc.reviewExportBeacon(targetId);
       removeCardAndAdvance(targetId);
       setSessionExported((n) => n + 1);
@@ -441,7 +469,7 @@ export function ReviewWindow() {
         removeCardAndAdvance(targetId);
         setSessionArchived((n) => n + 1);
         setLastUndoTarget({ id: targetId, kind: "archived" });
-        showToast(reason === "context_drift" ? "已标记理解有误并忽略" : "已忽略", {
+        showToast(reason === "context_drift" ? "已标记 AI 理解有误" : STATUS_META.archived.label, {
           actionLabel: "撤销",
           fadeOnTimeout: true,
           onAction: () => {
@@ -476,7 +504,7 @@ export function ReviewWindow() {
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        void ipc.closeReviewWindow();
+        void handleCloseReview();
         return;
       }
       const isUndo = e.key.toLowerCase() === "z";
@@ -525,6 +553,7 @@ export function ReviewWindow() {
     currentIndex,
     deleteUndo,
     handleArchiveCurrent,
+    handleCloseReview,
     handleSelectReviewCard,
     handleToggleQueueCollapsed,
     handleUndoDelete,
@@ -721,7 +750,7 @@ export function ReviewWindow() {
           <button
             type="button"
             title="关闭窗口 (Esc)"
-            onClick={() => void ipc.closeReviewWindow()}
+            onClick={() => void handleCloseReview()}
             className="qb-transition inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent hover:opacity-80"
             style={{ color: "var(--text-muted)" }}
           >
@@ -769,6 +798,7 @@ export function ReviewWindow() {
             needsApiKey={needsApiKey}
             onExport={() => void handleExportCurrent()}
             onArchive={(reason) => void handleArchiveCurrent(reason)}
+            onSaveBeaconText={handleSaveBeaconText}
             onSaveUserNote={async (note) => {
               if (currentCard) await handleSaveUserNote(currentCard.id, note);
             }}
@@ -785,7 +815,7 @@ export function ReviewWindow() {
               setSettingsSection("ai");
               setTab("settings");
             }}
-            onClose={() => void ipc.closeReviewWindow()}
+            onClose={() => void handleCloseReview()}
           />
         )}
 
@@ -796,7 +826,7 @@ export function ReviewWindow() {
             escapeTargetName={escapeTargetName}
             onExportRecord={async (id) => {
               try {
-                await pendingNoteSaves.current.get(id);
+                await pendingRecordSaves.current.get(id);
                 const res = await ipc.reviewExportBeacon(id);
                 await refreshData(true);
                 showToast("已存为 Markdown 笔记", {
@@ -812,7 +842,7 @@ export function ReviewWindow() {
             onArchiveRecord={async (id) => {
               await ipc.reviewArchiveBeacon(id, "low_value");
               await refreshData(true);
-              showToast("已移至「已忽略」");
+              showToast(STATUS_META.archived.label);
             }}
             onRestoreToReady={async (id) => {
               const nextStatus = await ipc.restoreBeaconToReady(id);
@@ -827,6 +857,7 @@ export function ReviewWindow() {
               showToast("已重新加入后台整理队列");
             }}
             onReanalyzeWithHint={(id, hint) => handleReanalyzeWithHint(id, hint, false)}
+            onSaveBeaconText={handleSaveBeaconText}
             onSaveUserNote={handleSaveUserNote}
             onDeleteRecord={handleDeleteRecord}
             onEscapeRecord={handleEscapeById}

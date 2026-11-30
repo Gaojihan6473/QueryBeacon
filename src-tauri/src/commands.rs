@@ -533,6 +533,23 @@ pub fn list_ready_beacons(state: State<'_, AppState>) -> Result<Vec<ReviewCardIt
 }
 
 #[tauri::command]
+pub fn save_beacon_text(
+    state: State<'_, AppState>,
+    beacon_id: i64,
+    raw_input: String,
+) -> Result<String, String> {
+    let text = raw_input.trim();
+    if text.is_empty() {
+        return Err("记录正文不能为空".into());
+    }
+    state
+        .db
+        .update_beacon_text(beacon_id, text)
+        .map_err(|e| e.to_string())?;
+    Ok(text.to_string())
+}
+
+#[tauri::command]
 pub fn save_user_note(
     app: AppHandle,
     state: State<'_, AppState>,

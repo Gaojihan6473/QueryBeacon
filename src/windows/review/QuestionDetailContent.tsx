@@ -14,6 +14,7 @@ import {
   getPrimaryQuestionTitle,
 } from "./helpers";
 import { MarkdownNoteEditor } from "./MarkdownNoteEditor";
+import { useAutosavedText } from "./useAutosavedText";
 
 interface QuestionDetailContentProps {
   recordKey: number;
@@ -35,6 +36,7 @@ interface QuestionDetailContentProps {
   onToggleModules: () => void;
   showSpaceShortcut?: boolean;
   onOpenAnchor: (anchor: string) => void;
+  onSaveBeaconText: (id: number, text: string) => Promise<void>;
   onSaveUserNote?: (note: string) => Promise<void>;
   onReanalyzeWithHint?: (hint: string) => Promise<void>;
 }
@@ -42,6 +44,49 @@ interface QuestionDetailContentProps {
 type AiTabKey = "core" | number;
 
 const CONTEXT_COLLAPSE_THRESHOLD = 110;
+
+const prepareBeaconText = (text: string) => text.trim() || null;
+
+function BeaconTextEditor({
+  title,
+  onSave,
+}: {
+  title: string;
+  onSave: (text: string) => Promise<void>;
+}) {
+  const [focused, setFocused] = useState(false);
+  const { draft, saveState, updateDraft, flush, beginComposition, endComposition } =
+    useAutosavedText(title, onSave, prepareBeaconText);
+
+  return (
+    <div>
+      <textarea
+        aria-label="记录正文"
+        rows={3}
+        spellCheck={false}
+        value={draft}
+        placeholder="写下记录正文…"
+        className="block max-h-[55vh] min-h-[1.45em] w-full resize-none rounded-sm border-0 bg-transparent p-0 text-[21px] font-semibold leading-[1.45] tracking-[-0.015em] text-[var(--text-primary)] outline-none [field-sizing:content] focus:bg-[var(--bg-subtle-soft)]"
+        onChange={(event) => updateDraft(event.currentTarget.value)}
+        onCompositionStart={beginComposition}
+        onCompositionEnd={(event) => endComposition(event.currentTarget.value)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => {
+          setFocused(false);
+          flush();
+        }}
+      />
+      {focused && saveState !== "idle" && (
+        <div className="qb-note-status" role="status">
+          {saveState === "saving" ? "正在保存正文…" : "正文已自动保存"}
+        </div>
+      )}
+      {!draft.trim() && (
+        <div className="qb-note-status" role="status">正文不能为空</div>
+      )}
+    </div>
+  );
+}
 
 /**
  * 统一的思考详情阅读视图（待批阅 & 全部记录共用）
@@ -69,6 +114,7 @@ export function QuestionDetailContent({
   onToggleModules,
   showSpaceShortcut = false,
   onOpenAnchor,
+  onSaveBeaconText,
   onSaveUserNote,
   onReanalyzeWithHint,
 }: QuestionDetailContentProps) {
@@ -160,12 +206,11 @@ export function QuestionDetailContent({
         </div>
 
         {/* L1：绝对主视觉 —— 用户自己的原始想法 */}
-        <h1
-          className="m-0 text-[21px] font-semibold leading-[1.45] tracking-[-0.015em]"
-          style={{ color: "var(--text-primary)" }}
-        >
-          {primaryTitle}
-        </h1>
+        <BeaconTextEditor
+          key={recordKey}
+          title={primaryTitle}
+          onSave={(text) => onSaveBeaconText(recordKey, text)}
+        />
 
         {/* L2：情境记忆轻纸贴条（柔和无框，默认最多露出 2 行） */}
         {trimmedContext.length > 0 && (

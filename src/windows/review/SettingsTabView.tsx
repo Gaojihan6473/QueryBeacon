@@ -31,6 +31,7 @@ import {
   isLocalLlmUrl,
   LLM_ACCESS_ROUTES,
   LLM_COMPANY_PRESETS,
+  STATUS_META,
 } from "./helpers";
 import type { LlmModelAccess } from "./helpers";
 
@@ -868,8 +869,8 @@ export function SettingsTabView({
                   },
                   {
                     keys: ["R"],
-                    label: "标记 AI 理解有误并忽略",
-                    note: "想让 AI 重新分析，可以展开 AI 辅助线索，点击「补词重算」。",
+                    label: "标记 AI 理解有误",
+                    note: "这条记录会移到「已阅」。想让 AI 重新分析，可直接展开 AI 辅助线索并点击「补词重算」。",
                   },
                   {
                     keys: ["↑ / ↓"],
@@ -882,7 +883,7 @@ export function SettingsTabView({
                   {
                     keys: ["Ctrl + Z"],
                     label: "撤销上一次批阅操作",
-                    note: "将刚保存或忽略的记录移回「待批阅」。",
+                    note: "将刚存为笔记或标为已阅的记录移回「待批阅」。",
                   },
                   {
                     keys: ["Ctrl + Z"],
@@ -928,7 +929,7 @@ export function SettingsTabView({
                   <div className="grid grid-cols-3 gap-2.5">
                     <StatTile label="累计记下问题" value={`${telemetry.totalCaptured}`} sub="含全部历史记录" />
                     <StatTile label="已存笔记" value={`${telemetry.exportedCount}`} sub="已写入本地 Markdown" accent="save" />
-                    <StatTile label="已忽略" value={`${telemetry.archivedCount}`} sub="可随时在记录中找回" />
+                    <StatTile label={STATUS_META.archived.label} value={`${telemetry.archivedCount}`} sub="可随时在记录中回看" />
                   </div>
 
                   {/* 队列健康状态条 */}
