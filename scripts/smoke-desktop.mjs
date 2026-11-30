@@ -234,6 +234,10 @@ async function run() {
       { timeoutMs: 5_000, label: "edge dock button mount" },
     );
     if (!edgeButtonExists) throw new Error("Edge dock button failed to mount");
+    await waitFor(
+      () => capture.evalJson(`Boolean(document.querySelector('.qb-bubble-shell textarea'))`),
+      { timeoutMs: 5_000, label: "capture input mount" },
+    );
 
     // 3. 若首次启动无 API Key 自动弹出了引导设置窗，先验证非白屏再关闭，确保后续测试“从零动态创建主面板”
     await sleep(450);
@@ -288,13 +292,20 @@ async function run() {
 
     // 4. 呼出展开态捕获窗，校验右上角「打开主面板」图标存在并真实点击
     await edge.evalJson(`window.__TAURI_INTERNALS__.invoke("open_capture_from_edge")`);
+    let captureState;
     await waitFor(
-      () =>
-        capture.evalJson(
-          `Boolean(document.querySelector('.qb-bubble-open') && document.querySelector('button[aria-label="打开主面板"]'))`,
-        ),
+      async () => {
+        captureState = await capture.evalJson(`({
+          open: Boolean(document.querySelector('.qb-bubble-open')),
+          focused: document.hasFocus(),
+          panelButton: Boolean(document.querySelector('button[aria-label="打开主面板"]')),
+        })`);
+        return captureState.open && captureState.panelButton;
+      },
       { timeoutMs: 5_000, label: "capture bubble open with top-right panel icon" },
-    );
+    ).catch((error) => {
+      throw new Error(`${error.message}. Last capture state: ${JSON.stringify(captureState ?? null)}`, { cause: error });
+    });
     await sleep(260);
     await capture.screenshot("smoke_capture.png");
     console.log("[smoke] Capture bubble opened cleanly with top-right main panel icon.");
