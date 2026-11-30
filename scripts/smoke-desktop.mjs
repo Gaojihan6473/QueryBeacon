@@ -293,6 +293,11 @@ async function run() {
 
     const deletedRecordText = "撤销删除冒烟测试记录";
     const deletedRecordNote = "恢复时应保留这条批注";
+    const readyRecords = [
+      { text: "已阅提示冒烟测试记录", note: null },
+      { text: "切换记录的第二条正文", note: "第二条的批注" },
+      { text: "切换记录的第三条正文", note: "第三条的批注" },
+    ];
     const db = new DatabaseSync(path.join(tmpDir, "querybeacon.db"));
     try {
       const now = Date.now();
@@ -300,14 +305,16 @@ async function run() {
         source_title, status, created_at, reviewed_at, expires_at, user_note)
         VALUES ('smoke-delete-undo', ?, 'normal', 'None', '', '', 'archived', ?, ?, ?, ?)`)
         .run(deletedRecordText, now, now, now, deletedRecordNote);
-      const ready = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source,
-        source_app, source_title, status, created_at, analyzed_at, expires_at)
-        VALUES ('smoke-mark-read-undo', '已阅提示冒烟测试记录', 'normal', 'None', '', '', 'ready', ?, ?, ?)`)
-        .run(now - 1000, now, now + 60_000);
-      db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
+      const insertReady = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source,
+        source_app, source_title, status, created_at, analyzed_at, expires_at, user_note)
+        VALUES (?, ?, 'normal', 'None', '', '', 'ready', ?, ?, ?, ?)`);
+      const insertAnalysis = db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
         core_insights_json, modules_json, topic_tags_json, model_used, created_at)
-        VALUES (?, '测试问题', '测试线索', '[]', '[]', '[]', 'smoke', ?)`)
-        .run(ready.lastInsertRowid, now);
+        VALUES (?, '测试问题', '测试线索', '[]', '[]', '[]', 'smoke', ?)`);
+      for (const [index, { text, note }] of readyRecords.entries()) {
+        const id = insertReady.run(`smoke-ready-${index}`, text, now - 1000 * (index + 1), now, now + 60_000, note).lastInsertRowid;
+        insertAnalysis.run(id, now);
+      }
     } finally {
       db.close();
     }
@@ -541,7 +548,27 @@ async function run() {
           button.textContent.includes(${JSON.stringify(text)})) === ${listed}`),
       { timeoutMs: 3_000, label: `record detail and search results reflect "${text}"` },
     );
-    await waitForBeaconText("已阅提示冒烟测试记录");
+    const verifyRecordSwitch = async ({ text, note }) => {
+      await clickButtonByText(text);
+      await waitFor(
+        () => review.evalJson(`(() => {
+          const bodies = document.querySelectorAll('textarea[aria-label="记录正文"]');
+          const notes = document.querySelectorAll('textarea[aria-label="Markdown 批注"]');
+          return bodies.length === 1 && bodies[0].value === ${JSON.stringify(text)} &&
+            notes.length === 1 && notes[0].value === ${JSON.stringify(note ?? "")};
+        })()`),
+        { timeoutMs: 3_000, label: `one body and one note for the selected record "${text}"` },
+      );
+    };
+    for (const record of readyRecords) await verifyRecordSwitch(record);
+    const editedThirdRecord = { ...readyRecords[2], text: "切换时自动保存的第三条正文" };
+    await editBeaconText(editedThirdRecord.text);
+    await verifyRecordSwitch(readyRecords[0]);
+    await waitFor(() => review.evalJson(`Array.from(document.querySelectorAll('aside button'))
+      .some((button) => button.textContent.includes(${JSON.stringify(editedThirdRecord.text)}))`),
+    { timeoutMs: 3_000, label: "switching records saves the draft to its own record" });
+    await verifyRecordSwitch(editedThirdRecord);
+    await verifyRecordSwitch(readyRecords[0]);
     await editBeaconText(reviewEditText);
     await waitForBeaconText(reviewEditText);
     await waitFor(() => review.evalJson(`document.activeElement === ${bodyEditor} &&
@@ -565,6 +592,7 @@ async function run() {
       { timeoutMs: 3_000, label: "Records tab search bar" },
     );
     await review.screenshot("smoke_records.png");
+    for (const record of [readyRecords[1], editedThirdRecord]) await verifyRecordSwitch(record);
     const recordsSearch = `document.querySelector('input[placeholder*="搜索记过的问题"]')`;
     await review.evalJson(`${recordsSearch}.focus()`);
     await review.send("Input.insertText", { text: reviewEditText });

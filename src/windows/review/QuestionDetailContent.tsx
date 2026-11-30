@@ -125,14 +125,6 @@ export function QuestionDetailContent({
   const [submittingHint, setSubmittingHint] = useState(false);
 
   useEffect(() => {
-    setShowFullContext(false);
-    setActiveAiTab("core");
-    setHintOpen(false);
-    setHintDraft("");
-    setSubmittingHint(false);
-  }, [recordKey]);
-
-  useEffect(() => {
     if (!modulesExpanded) {
       setActiveAiTab("core");
       setHintOpen(false);
@@ -207,7 +199,6 @@ export function QuestionDetailContent({
 
         {/* L1：绝对主视觉 —— 用户自己的原始想法 */}
         <BeaconTextEditor
-          key={recordKey}
           title={primaryTitle}
           onSave={(text) => onSaveBeaconText(recordKey, text)}
         />
@@ -247,7 +238,6 @@ export function QuestionDetailContent({
         {/* L3：个人想法 / 批注（大块安静白纸手写区，始终排在 AI 之前） */}
         {onSaveUserNote && (
           <MarkdownNoteEditor
-            key={recordKey}
             value={userNote ?? ""}
             onSave={onSaveUserNote}
             onOpenLink={onOpenAnchor}

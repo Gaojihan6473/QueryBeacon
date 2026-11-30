@@ -386,6 +386,7 @@ export function RecordsTabView({
                 <div className="flex-1 overflow-y-auto">
                   <div className="flex min-h-full flex-col px-8 pt-7 pb-8">
                     <QuestionDetailContent
+                    key={selected.id}
                     recordKey={selected.id}
                     rawInput={selected.rawInput}
                     onSaveBeaconText={(id, text) => {
