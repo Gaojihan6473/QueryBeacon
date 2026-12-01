@@ -383,7 +383,7 @@ async function run() {
     const resizeCapture = (cardHeight) => capture.evalJson(`window.__TAURI_INTERNALS__.invoke('resize_capture_window', { cardHeight: ${cardHeight} })`);
     // 真实入口可能已经捕获到了桌面选区，先将原生窗口恢复到无选区的高度。
     await resizeCapture(captureCardHeight);
-    await showCaptureContext({});
+    await showCaptureContext({ hasStagedScreenshot: true });
     await waitFor(
       () => capture.evalJson(`Boolean(document.querySelector('.qb-bubble-open')) &&
         Math.abs(innerHeight - ${captureCardHeight + captureWindowPadding}) <= 2 &&
@@ -392,6 +392,22 @@ async function run() {
         document.querySelector('button[aria-label="存入队列"]').disabled`),
       { timeoutMs: 3_000, label: "window source stays local and cannot be submitted without input" },
     );
+    await waitFor(
+      () => capture.evalJson(`(() => {
+        const button = document.querySelector('button[aria-label="附带当前画面"]');
+        const [label, hint] = button?.querySelectorAll('span') ?? [];
+        if (label?.textContent !== '附带画面' || hint?.textContent !== 'Alt+S') return false;
+        const centerY = (element) => {
+          const { top, height } = element.getBoundingClientRect();
+          return top + height / 2;
+        };
+        return getComputedStyle(label).lineHeight === getComputedStyle(hint).lineHeight &&
+          Math.abs(centerY(label) - centerY(button)) < 0.5 &&
+          Math.abs(centerY(hint) - centerY(button)) <= 2;
+      })()`),
+      { timeoutMs: 3_000, label: "Alt+S hint aligns with the screenshot button label" },
+    );
+    await capture.screenshot("smoke_capture_screenshot_hint.png");
 
     const selectionText = Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行选区测试文字`).join("\n");
     // Match the initial native dimensions for a capture with selected text.

@@ -1019,6 +1019,23 @@ impl Database {
             total_tokens,
         })
     }
+
+    pub fn count_analyses_today(&self) -> Result<usize, StorageError> {
+        let now_local = chrono::Local::now();
+        let today_start_ms = now_local
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or_else(|| Utc::now().timestamp_millis() - 86_400_000);
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM beacon_analyses WHERE created_at >= ?1",
+            params![today_start_ms],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
 }
 
 fn query_cards_by_status(

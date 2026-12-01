@@ -10,6 +10,8 @@ static EDGE_ANCHOR_Y_PERMILLE: AtomicU32 = AtomicU32::new(500);
 pub static EDGE_DRAGGING: AtomicBool = AtomicBool::new(false);
 /// 气泡输入窗当前展开时置 true，暂停边缘悬停探测。
 pub static CAPTURE_OPEN: AtomicBool = AtomicBool::new(false);
+/// 用户通过托盘右键隐藏右缘停靠信标时置 true，暂停边缘热区唤醒（不影响键盘双击唤起）。
+pub static EDGE_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 pub fn clamp_anchor_ratio(ratio: f64) -> f64 {
     if ratio.is_finite() {
@@ -54,8 +56,8 @@ pub fn spawn_edge_probe(tx: SyncSender<EdgeProbeEvent>) {
                     continue;
                 };
 
-                // 展开态期间不拦截鼠标，也不维持停靠小块悬停
-                if CAPTURE_OPEN.load(Ordering::Acquire) {
+                // 展开态或用户手动隐藏右缘信标期间不拦截鼠标，也不维持停靠小块悬停
+                if CAPTURE_OPEN.load(Ordering::Acquire) || EDGE_HIDDEN.load(Ordering::Acquire) {
                     if hovered {
                         hovered = false;
                         let _ = tx.try_send(EdgeProbeEvent::HoverChanged(false));

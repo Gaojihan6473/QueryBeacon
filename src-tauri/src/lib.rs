@@ -268,10 +268,44 @@ fn show_capture(
         .record_telemetry("capture_open", Some(latency), None);
 }
 
+pub(crate) fn apply_edge_visibility(app: &AppHandle, hidden: bool) {
+    edge_probe::EDGE_HIDDEN.store(hidden, Ordering::Release);
+    let Some(edge_win) = app.get_webview_window("beacon-edge") else {
+        return;
+    };
+    if hidden {
+        let _ = edge_win.set_ignore_cursor_events(true);
+        let _ = edge_win.emit("beacon:edge-hover", false);
+        let _ = edge_win.hide();
+    } else {
+        position_edge_window(app);
+        window_chrome::strip_transparent_window_frame(&edge_win);
+        window_chrome::apply_no_activate_style(&edge_win);
+        let _ = edge_win.set_ignore_cursor_events(true);
+        let _ = edge_win.show();
+    }
+}
+
+fn edge_toggle_menu_label(hidden: bool) -> &'static str {
+    if hidden {
+        "显示边缘信标"
+    } else {
+        "隐藏边缘信标"
+    }
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_review = MenuItem::with_id(app, "open_review", "待批阅", true, None::<&str>)?;
     let open_records = MenuItem::with_id(app, "open_records", "全部记录", true, None::<&str>)?;
     let open_settings = MenuItem::with_id(app, "open_settings", "设置", true, None::<&str>)?;
+    let initial_hidden = edge_probe::EDGE_HIDDEN.load(Ordering::Acquire);
+    let toggle_edge_hidden = MenuItem::with_id(
+        app,
+        "toggle_edge_hidden",
+        edge_toggle_menu_label(initial_hidden),
+        true,
+        None::<&str>,
+    )?;
     let toggle_pause =
         MenuItem::with_id(app, "toggle_pause", "暂停 / 恢复捕获", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 QueryBeacon", true, None::<&str>)?;
@@ -282,11 +316,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &open_review,
             &open_records,
             &open_settings,
+            &toggle_edge_hidden,
             &toggle_pause,
             &quit,
         ],
     )?;
 
+    let toggle_edge_item = toggle_edge_hidden.clone();
     let mut tray_builder = TrayIconBuilder::new();
     if let Some(icon) = app.default_window_icon() {
         tray_builder = tray_builder.icon(icon.clone());
@@ -294,7 +330,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let _builder = tray_builder
         .menu(&menu)
         .tooltip("QueryBeacon 认知信标")
-        .on_menu_event(|app, event| match event.id().as_ref() {
+        .on_menu_event(move |app, event| match event.id().as_ref() {
             "open_review" => {
                 commands::open_or_focus_review(app, ReviewTab::Review);
             }
@@ -303,6 +339,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "open_settings" => {
                 commands::open_or_focus_review(app, ReviewTab::Settings);
+            }
+            "toggle_edge_hidden" => {
+                let state = app.state::<AppState>();
+                let next_hidden = !edge_probe::EDGE_HIDDEN.load(Ordering::Acquire);
+                if let Ok(mut settings) = state.db.get_settings() {
+                    settings.edge_hidden = next_hidden;
+                    let _ = state.db.save_settings(&settings);
+                }
+                apply_edge_visibility(app, next_hidden);
+                let _ = toggle_edge_item.set_text(edge_toggle_menu_label(next_hidden));
             }
             "toggle_pause" => {
                 let state = app.state::<AppState>();
@@ -447,13 +493,18 @@ pub(crate) fn complete_splash_handoff(app: &AppHandle) {
 
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        position_edge_window(&handle);
-        if let Some(edge_win) = handle.get_webview_window("beacon-edge") {
-            window_chrome::strip_transparent_window_frame(&edge_win);
-            window_chrome::apply_no_activate_style(&edge_win);
-            let _ = edge_win.show();
+        let hidden = edge_probe::EDGE_HIDDEN.load(Ordering::Acquire);
+        if hidden {
+            apply_edge_visibility(&handle, true);
+        } else {
+            position_edge_window(&handle);
+            if let Some(edge_win) = handle.get_webview_window("beacon-edge") {
+                window_chrome::strip_transparent_window_frame(&edge_win);
+                window_chrome::apply_no_activate_style(&edge_win);
+                let _ = edge_win.show();
+            }
+            let _ = handle.emit_to("beacon-edge", "beacon:capture-flash", ());
         }
-        let _ = handle.emit_to("beacon-edge", "beacon:capture-flash", ());
 
         // 留出极短一帧完成真实停靠小块重绘后再销毁开场全屏窗口，保证零闪烁且零常驻内存
         let close_app = handle.clone();
@@ -514,6 +565,7 @@ fn prepare_app_state(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     if let Ok(settings) = db.get_settings() {
         CAPTURE_PAUSED.store(settings.capture_paused, Ordering::Release);
         edge_probe::set_edge_anchor_y_ratio(settings.edge_anchor_y_ratio);
+        edge_probe::EDGE_HIDDEN.store(settings.edge_hidden, Ordering::Release);
     }
 
     app.manage(AppState {

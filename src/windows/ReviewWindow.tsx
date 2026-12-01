@@ -805,6 +805,22 @@ export function ReviewWindow() {
             queuedCount={queuedCount}
             failedCount={failedCount}
             needsApiKey={needsApiKey}
+            aiGenerateMode={settings?.aiGenerateMode ?? "auto"}
+            onGenerateAiCurrent={() => {
+              if (!currentCard) return;
+              const targetId = currentCard.id;
+              void (async () => {
+                try {
+                  await pendingRecordSaves.current.get(targetId);
+                  await ipc.retrySingleBeacon(targetId);
+                  removeCardAndAdvance(targetId);
+                  await refreshData(true);
+                  showToast("已开始生成 AI 线索，完成后会自动回到「待批阅」");
+                } catch (err) {
+                  showToast(`触发生成失败：${String(err)}`);
+                }
+              })();
+            }}
             onExport={() => void handleExportCurrent()}
             onArchive={(reason) => void handleArchiveCurrent(reason)}
             onSaveBeaconText={handleSaveBeaconText}

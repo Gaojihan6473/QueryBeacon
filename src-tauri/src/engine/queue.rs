@@ -1,5 +1,6 @@
 use crate::engine::reveal_gate;
 use crate::llm::client::{is_local_endpoint, LlmClient, LlmError};
+use crate::models::AiGenerateMode;
 use crate::storage::sqlite::Database;
 use crate::storage::{attachments, credentials};
 use std::collections::{HashMap, HashSet};
@@ -193,8 +194,11 @@ pub fn spawn_inference_worker(
                         }
                     }
                 }
-            } else if !in_place_paused {
-                // 2) 常规队列空闲时：对尚在「待批阅」且缺 AI 线索的记录做无闪烁原位补算
+            } else if !in_place_paused
+                && settings.ai_generate_mode == AiGenerateMode::Auto
+                && db.count_analyses_today().unwrap_or(0) < settings.daily_ai_limit as usize
+            {
+                // 2) 常规队列空闲且为自动模式未超当日上限时：对尚在「待批阅」且缺 AI 线索的记录做无闪烁原位补算
                 let mut skip_ids: Vec<i64> = in_place_skipped.iter().copied().collect();
                 for (&id, &(_attempts, ready_at)) in &in_place_retries {
                     if now < ready_at && !skip_ids.contains(&id) {

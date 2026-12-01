@@ -11,7 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
-import type { DiscardReason, ReviewCardItem } from "../../shared/types";
+import type { AiGenerateMode, DiscardReason, ReviewCardItem } from "../../shared/types";
 import {
   formatShortTime,
   formatSourceName,
@@ -37,6 +37,8 @@ interface ReviewTabViewProps {
   queuedCount: number;
   failedCount: number;
   needsApiKey: boolean;
+  aiGenerateMode: AiGenerateMode;
+  onGenerateAiCurrent: () => void;
   onExport: () => void;
   onArchive: (reason: DiscardReason) => void;
   onSaveBeaconText: (id: number, text: string) => Promise<void>;
@@ -69,6 +71,8 @@ export function ReviewTabView({
   queuedCount,
   failedCount,
   needsApiKey,
+  aiGenerateMode,
+  onGenerateAiCurrent,
   onExport,
   onArchive,
   onSaveBeaconText,
@@ -83,7 +87,6 @@ export function ReviewTabView({
   onClose,
 }: ReviewTabViewProps) {
   const activeItemRef = useRef<HTMLButtonElement | null>(null);
-  const estMinutes = Math.max(1, Math.ceil(cards.length * 0.6));
 
   useEffect(() => {
     activeItemRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -175,7 +178,7 @@ export function ReviewTabView({
                     className="qb-mono text-[11px]"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    {cards.length} 条 · 约 {estMinutes} 分钟
+                    {cards.length} 条
                   </span>
                 </div>
                 <button
@@ -358,6 +361,35 @@ export function ReviewTabView({
                           style={{ color: "var(--accent-beacon)" }}
                         >
                           检查模型设置 →
+                        </span>
+                      </button>
+                    ) : aiGenerateMode === "manual" || activeQueuedCount === 0 ? (
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={onGenerateAiCurrent}
+                        className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90 disabled:cursor-default disabled:opacity-50"
+                        style={{
+                          backgroundColor: "var(--bg-subtle)",
+                          color: "var(--text-secondary)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <Sparkles
+                          size={12}
+                          className="shrink-0"
+                          style={{ color: "var(--accent-beacon)" }}
+                        />
+                        <span>
+                          {aiGenerateMode === "manual"
+                            ? "当前为按需模式，尚未消耗 AI 额度"
+                            : "暂未自动生成 AI 线索"}
+                        </span>
+                        <span
+                          className="font-medium"
+                          style={{ color: "var(--accent-beacon)" }}
+                        >
+                          生成 AI 线索
                         </span>
                       </button>
                     ) : (

@@ -464,53 +464,55 @@ export function QuestionDetailContent({
                   </div>
                 )}
 
-                {/* 分段 Tab 导航栏（核心线索 + 各动态视角） */}
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1 text-[12px]">
-                    <button
-                      type="button"
-                      onClick={() => setActiveAiTab("core")}
-                      className="qb-transition cursor-pointer rounded-[7px] border-0 px-2.5 py-1 font-medium"
-                      style={{
-                        backgroundColor:
-                          activeAiTab === "core" ? "var(--bg-subtle)" : "transparent",
-                        color:
-                          activeAiTab === "core"
-                            ? "var(--text-primary)"
-                            : "var(--text-muted)",
-                      }}
-                    >
-                      核心线索
-                    </button>
-
-                    {modules.map((mod, idx) => {
-                      const isActive = activeAiTab === idx;
-                      const isChallenge = mod.kind === "challenge";
-                      return (
-                        <button
-                          key={`${mod.kind}-${idx}`}
-                          type="button"
-                          onClick={() => setActiveAiTab(idx)}
-                          className="qb-transition cursor-pointer rounded-[7px] border-0 px-2.5 py-1 font-medium"
-                          style={{
-                            backgroundColor: isActive ? "var(--bg-subtle)" : "transparent",
-                            color: isActive
-                              ? isChallenge
-                                ? "var(--accent-challenge)"
-                                : "var(--text-primary)"
+                {/* 分段 Tab 导航栏（有多个视角时展示切换栏；极简提醒模式隐藏多余 Tab 栏） */}
+                {modules.length > 0 && (
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1 text-[12px]">
+                      <button
+                        type="button"
+                        onClick={() => setActiveAiTab("core")}
+                        className="qb-transition cursor-pointer rounded-[7px] border-0 px-2.5 py-1 font-medium"
+                        style={{
+                          backgroundColor:
+                            activeAiTab === "core" ? "var(--bg-subtle)" : "transparent",
+                          color:
+                            activeAiTab === "core"
+                              ? "var(--text-primary)"
                               : "var(--text-muted)",
-                          }}
-                        >
-                          {mod.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                        }}
+                      >
+                        核心线索
+                      </button>
 
-                  <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    仅供参考
-                  </span>
-                </div>
+                      {modules.map((mod, idx) => {
+                        const isActive = activeAiTab === idx;
+                        const isChallenge = mod.kind === "challenge";
+                        return (
+                          <button
+                            key={`${mod.kind}-${idx}`}
+                            type="button"
+                            onClick={() => setActiveAiTab(idx)}
+                            className="qb-transition cursor-pointer rounded-[7px] border-0 px-2.5 py-1 font-medium"
+                            style={{
+                              backgroundColor: isActive ? "var(--bg-subtle)" : "transparent",
+                              color: isActive
+                                ? isChallenge
+                                  ? "var(--accent-challenge)"
+                                  : "var(--text-primary)"
+                                : "var(--text-muted)",
+                            }}
+                          >
+                            {mod.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      仅供参考
+                    </span>
+                  </div>
+                )}
 
                 {/* Tab 内容面板（紧凑轻量，不拉长整屏瀑布） */}
                 <div

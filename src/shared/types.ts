@@ -124,6 +124,7 @@ export type ThemeMode = "system" | "light" | "dark";
 export type ExportMode = "single_file" | "weekly_append";
 
 export type RevealMode = "fixedWindow" | "afterCapture" | "immediate";
+export type AiGenerateMode = "auto" | "manual";
 
 export interface AppSettings {
   theme: ThemeMode;
@@ -133,12 +134,15 @@ export interface AppSettings {
   revealDelayHours: number;
   llmBaseUrl: string;
   llmModel: string;
+  aiGenerateMode: AiGenerateMode;
+  dailyAiLimit: number;
   exportDir: string;
   exportMode: ExportMode;
   escapeTargetUrl: string;
   privacyBlacklistApps: string[];
   privacyBlacklistTitles: string[];
   capturePaused: boolean;
+  edgeHidden: boolean;
   edgeAnchorYRatio: number;
 }
 

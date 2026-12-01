@@ -250,6 +250,18 @@ fn default_reveal_delay_hours() -> u32 {
     5
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiGenerateMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+fn default_daily_ai_limit() -> u32 {
+    50
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -262,12 +274,18 @@ pub struct AppSettings {
     pub reveal_delay_hours: u32,
     pub llm_base_url: String,
     pub llm_model: String,
+    #[serde(default)]
+    pub ai_generate_mode: AiGenerateMode,
+    #[serde(default = "default_daily_ai_limit")]
+    pub daily_ai_limit: u32,
     pub export_dir: String,
     pub export_mode: ExportMode,
     pub escape_target_url: String,
     pub privacy_blacklist_apps: Vec<String>,
     pub privacy_blacklist_titles: Vec<String>,
     pub capture_paused: bool,
+    #[serde(default)]
+    pub edge_hidden: bool,
     #[serde(default = "default_edge_anchor_y_ratio")]
     pub edge_anchor_y_ratio: f64,
 }
@@ -299,6 +317,8 @@ impl AppSettings {
             reveal_delay_hours: default_reveal_delay_hours(),
             llm_base_url: "https://api.deepseek.com/v1".to_string(),
             llm_model: "deepseek-flash".to_string(),
+            ai_generate_mode: AiGenerateMode::Auto,
+            daily_ai_limit: default_daily_ai_limit(),
             export_dir,
             export_mode: ExportMode::SingleFile,
             escape_target_url: "https://chatgpt.com/?q={encoded_prompt}".to_string(),
@@ -318,6 +338,7 @@ impl AppSettings {
                 "vault".to_string(),
             ],
             capture_paused: false,
+            edge_hidden: false,
             edge_anchor_y_ratio: default_edge_anchor_y_ratio(),
         }
     }

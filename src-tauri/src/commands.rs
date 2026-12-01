@@ -3,9 +3,9 @@ use crate::export::escape_hatch;
 use crate::export::markdown::{MarkdownExporter, NoteExporter};
 use crate::llm::client::{is_local_endpoint, LlmClient, LlmError};
 use crate::models::{
-    ApiKeyStatus, AppSettings, BeaconRecordItem, CaptureDragState, CaptureImagePreview,
-    CaptureSessionContext, ContextSource, DiscardReason, EdgeStatePayload, EscapeResult,
-    ExportResult, LlmTestResult, ReviewCardItem, ReviewTab, TelemetrySummary,
+    AiGenerateMode, ApiKeyStatus, AppSettings, BeaconRecordItem, CaptureDragState,
+    CaptureImagePreview, CaptureSessionContext, ContextSource, DiscardReason, EdgeStatePayload,
+    EscapeResult, ExportResult, LlmTestResult, ReviewCardItem, ReviewTab, TelemetrySummary,
 };
 use crate::os::context::screenshot::{self, CaptureScreenshotState};
 use crate::os::edge_probe::{self, CAPTURE_OPEN, EDGE_DRAGGING};
@@ -306,7 +306,16 @@ pub fn submit_beacon(
     };
 
     let llm_ready = has_llm_configured(&state.db);
-    let initial_status = if llm_ready { "queued" } else { "ready" };
+    let settings = state.db.get_settings().ok();
+    let auto_queue = llm_ready
+        && settings
+            .as_ref()
+            .map(|s| {
+                s.ai_generate_mode == AiGenerateMode::Auto
+                    && state.db.count_analyses_today().unwrap_or(0) < s.daily_ai_limit as usize
+            })
+            .unwrap_or(true);
+    let initial_status = if auto_queue { "queued" } else { "ready" };
 
     if let Err(err) = state.db.insert_beacon_with_image(
         &uuid,
@@ -337,7 +346,7 @@ pub fn submit_beacon(
     );
 
     // 窗口隐藏交由前端播完收回气泡动效后调 finish_capture_hide(true)，避免动画被截断
-    if llm_ready {
+    if auto_queue {
         state.queue_notify.notify_one();
     } else {
         reveal_gate::evaluate_and_emit(&app, &state.db);
@@ -1139,8 +1148,12 @@ pub fn save_settings(
     if !(1..=24).contains(&settings.reveal_delay_hours) {
         return Err("记录后的提醒延迟须为 1–24 小时".to_string());
     }
-    // 保留用户通过直接拖拽停靠小块调整的最新高度，避免被设置页旧快照覆盖
+    if !(1..=500).contains(&settings.daily_ai_limit) {
+        return Err("每日自动整理上限须为 1–500 条".to_string());
+    }
+    // 保留用户通过托盘右键或拖拽停靠小块调整的最新状态，避免被设置页旧快照覆盖
     settings.edge_anchor_y_ratio = edge_probe::get_edge_anchor_y_ratio();
+    settings.edge_hidden = edge_probe::EDGE_HIDDEN.load(Ordering::Acquire);
     state
         .db
         .save_settings(&settings)

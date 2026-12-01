@@ -497,7 +497,7 @@ export function CaptureWindow() {
     };
   }, [collapseAndHide, dragging, escapeHint, phase, submitting]);
 
-  const handleStripContext = async () => {
+  const handleStripContext = useCallback(async () => {
     if (submitting || phaseRef.current !== "open") return;
     setSubmitting(true);
     suppressBlurRef.current = true;
@@ -510,9 +510,9 @@ export function CaptureWindow() {
       suppressBlurRef.current = false;
       textareaRef.current?.focus();
     }
-  };
+  }, [submitting]);
 
-  const handleAttachScreenshot = async () => {
+  const handleAttachScreenshot = useCallback(async () => {
     if (submitting || imageBusy || phaseRef.current !== "open") return;
     setImageBusy(true);
     setImageError(null);
@@ -529,9 +529,9 @@ export function CaptureWindow() {
       suppressBlurRef.current = false;
       textareaRef.current?.focus();
     }
-  };
+  }, [imageBusy, submitting]);
 
-  const handleRemoveScreenshot = async () => {
+  const handleRemoveScreenshot = useCallback(async () => {
     if (submitting || imageBusy || phaseRef.current !== "open") return;
     setImageBusy(true);
     setImageError(null);
@@ -549,7 +549,7 @@ export function CaptureWindow() {
       suppressBlurRef.current = false;
       textareaRef.current?.focus();
     }
-  };
+  }, [imageBusy, submitting]);
 
   const handleToggleImagePreview = async () => {
     if (!hasImage || imageBusy) return;
@@ -797,6 +797,32 @@ export function CaptureWindow() {
 
       if (dragging || submitting || croppingImageRef.current) return;
 
+      // 捕获窗两键快捷操作（仅本窗聚焦时生效，附带与取消均静默无提示）
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const lowerKey = e.key.toLowerCase();
+        if (e.code === "KeyS" || lowerKey === "s") {
+          e.preventDefault();
+          if (hasImageRef.current) {
+            void handleRemoveScreenshot();
+          } else if (hasStagedImage && ctx.source !== "PrivacyBlocked") {
+            void handleAttachScreenshot();
+          }
+          return;
+        }
+        if (e.code === "KeyX" || lowerKey === "x") {
+          e.preventDefault();
+          const hasRemovableSource =
+            Boolean(selectionText) ||
+            (ctx.source !== "Stripped" &&
+              ctx.source !== "PrivacyBlocked" &&
+              Boolean(ctx.sourceApp.trim() || ctx.sourceTitle.trim() || ctx.sourceAnchor));
+          if (hasRemovableSource) {
+            void handleStripContext();
+          }
+          return;
+        }
+      }
+
       if (e.key === "Enter") {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
         const target = e.target as HTMLElement | null;
@@ -819,7 +845,23 @@ export function CaptureWindow() {
 
     window.addEventListener("keydown", onWindowKeyDown);
     return () => window.removeEventListener("keydown", onWindowKeyDown);
-  }, [collapseAndHide, dragging, handleEscapeHatch, handleSubmit, phase, submitting]);
+  }, [
+    collapseAndHide,
+    ctx.source,
+    ctx.sourceAnchor,
+    ctx.sourceApp,
+    ctx.sourceTitle,
+    dragging,
+    handleAttachScreenshot,
+    handleEscapeHatch,
+    handleRemoveScreenshot,
+    handleStripContext,
+    handleSubmit,
+    hasStagedImage,
+    phase,
+    selectionText,
+    submitting,
+  ]);
 
   // 气泡浮窗自由拖动：卡片内任意非输入/非按钮区按住即可流畅拖动，靠近右缘自动磁吸同步停靠高度
   const handleCardPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -934,7 +976,7 @@ export function CaptureWindow() {
           </button>
           <button
             type="button"
-            title="移除选区和本地来源"
+            title="移除选区和本地来源 (Alt+X)"
             aria-label="移除选区和本地来源"
             disabled={submitting}
             onMouseDown={(e) => e.preventDefault()}
@@ -996,7 +1038,7 @@ export function CaptureWindow() {
         </span>
         <button
           type="button"
-          title="移除本地来源"
+          title="移除本地来源 (Alt+X)"
           aria-label="移除本地来源"
           disabled={submitting}
           onMouseDown={(e) => e.preventDefault()}
@@ -1063,7 +1105,7 @@ export function CaptureWindow() {
           </button>
           <button
             type="button"
-            title="移除附带画面"
+            title="移除附带画面 (Alt+S)"
             aria-label="移除附带画面"
             disabled={submitting || imageBusy}
             onMouseDown={(e) => e.preventDefault()}
@@ -1085,7 +1127,7 @@ export function CaptureWindow() {
       return (
         <button
           type="button"
-          title="叠加附带当前窗口画面（或直接 Ctrl+V 贴图）"
+          title="附带当前窗口画面 (Alt+S，也可 Ctrl+V 贴图)"
           aria-label="附带当前画面"
           disabled={submitting || imageBusy}
           onMouseDown={(e) => e.preventDefault()}
@@ -1105,12 +1147,12 @@ export function CaptureWindow() {
     return (
       <button
         type="button"
-        title="一键附带刚捕获的当前窗口画面（也可直接 Ctrl+V 贴图）"
+        title="附带当前窗口画面 (Alt+S，也可 Ctrl+V 贴图)"
         aria-label="附带当前画面"
         disabled={submitting || imageBusy}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => void handleAttachScreenshot()}
-        className="qb-transition inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12px] font-medium hover:opacity-90 disabled:opacity-45"
+        className="qb-transition inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px]/4 font-medium hover:opacity-90 disabled:opacity-45"
         style={{
           backgroundColor: "var(--chip-bg)",
           border: "1px solid var(--chip-border)",
@@ -1119,6 +1161,7 @@ export function CaptureWindow() {
       >
         <Camera size={12} />
         <span>附带画面</span>
+        <span className="qb-mono translate-y-[1.5px] text-[10px]/4 font-normal opacity-55">Alt+S</span>
       </button>
     );
   };
@@ -1233,7 +1276,7 @@ export function CaptureWindow() {
                 ? "记下此刻的想法，或直接回车留存选区..."
                 : hasImage
                   ? "记下此刻的想法，或直接回车留存画面..."
-                  : "记下此刻闪过的疑问、直觉或灵感..."
+                  : "记下此刻闪过的念头、疑问或速记..."
             }
             className="w-full resize-none border-0 bg-transparent p-0 pr-7 text-[15px] leading-[1.55] outline-none select-text placeholder:opacity-55"
             style={{

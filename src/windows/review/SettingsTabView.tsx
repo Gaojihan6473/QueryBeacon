@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
+  AiGenerateMode,
   ApiKeyStatus,
   AppSettings,
   LlmTestResult,
@@ -43,6 +44,19 @@ const REVEAL_MODES: { value: RevealMode; label: string }[] = [
   { value: "immediate", label: "整理完成即提醒" },
 ];
 const REVEAL_DELAY_HOURS = Array.from({ length: 24 }, (_, index) => index + 1);
+const DAILY_AI_LIMIT_OPTIONS = [20, 50, 100, 200];
+const AI_GENERATE_MODES: { value: AiGenerateMode; title: string; desc: string }[] = [
+  {
+    value: "auto",
+    title: "自动整理（含备忘识趣门控）",
+    desc: "新记录入队后静默整理；遇到行动待办或简单备忘自动收敛为极简提醒，不硬做长篇概念分析。",
+  },
+  {
+    value: "manual",
+    title: "仅手动按需生成",
+    desc: "新记录零后台消耗直接进入待批阅，仅在回看时点击「生成 AI 线索」才调用模型。",
+  },
+];
 
 interface SettingsTabViewProps {
   initialSection?: SettingsSection;
@@ -441,6 +455,70 @@ export function SettingsTabView({
                   </div>
                 )}
               </div>
+
+              {/* AI 线索生成方式与每日软上限 */}
+              <div
+                className="flex flex-col gap-3 pt-4"
+                style={{ borderTop: "1px solid var(--border-hairline)" }}
+              >
+                <div className="flex flex-col gap-2">
+                  <span className="text-[12px] font-medium" style={{ color: "var(--text-primary)" }}>
+                    AI 线索生成方式
+                  </span>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {AI_GENERATE_MODES.map((opt) => {
+                      const active = (draft.aiGenerateMode ?? "auto") === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setDraft({ ...draft, aiGenerateMode: opt.value })}
+                          className="qb-transition flex cursor-pointer flex-col gap-1 rounded-[10px] p-3 text-left"
+                          style={{
+                            backgroundColor: "var(--bg-subtle)",
+                            border: active
+                              ? "1.5px solid var(--accent-beacon)"
+                              : "1px solid var(--border-hairline)",
+                          }}
+                        >
+                          <span className="text-[12.5px] font-medium" style={{ color: "var(--text-primary)" }}>
+                            {opt.title}
+                          </span>
+                          <span className="text-[11px] leading-[1.55]" style={{ color: "var(--text-muted)" }}>
+                            {opt.desc}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {(draft.aiGenerateMode ?? "auto") === "auto" && (
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-[12px] font-medium" style={{ color: "var(--text-primary)" }}>
+                        每日自动整理上限
+                      </span>
+                      <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        超限后自动转为按需生成，不影响手动单条触发
+                      </span>
+                    </div>
+                    <select
+                      aria-label="每日自动整理上限"
+                      className="rounded-[8px] px-2.5 py-1.5 text-[12px]"
+                      style={inputStyle}
+                      value={draft.dailyAiLimit ?? 50}
+                      onChange={(e) => setDraft({ ...draft, dailyAiLimit: Number(e.target.value) })}
+                    >
+                      {DAILY_AI_LIMIT_OPTIONS.map((limit) => (
+                        <option key={limit} value={limit}>
+                          {limit} 条 / 日
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -824,8 +902,8 @@ export function SettingsTabView({
                   },
                   {
                     keys: ["点击任务栏托盘图标"],
-                    label: "打开主面板",
-                    note: "有待批阅记录时打开「待批阅」，否则打开「全部记录」。右键可暂停捕获。",
+                    label: "打开主面板或显隐边缘信标",
+                    note: "左键打开主面板；右键可一键「隐藏 / 显示边缘信标」（共享屏幕零露出，键盘双击仍可用）或暂停捕获。",
                   },
                 ]}
               />
@@ -836,12 +914,22 @@ export function SettingsTabView({
                   {
                     keys: ["Enter"],
                     label: "保存记录并返回原窗口",
-                    note: "已选中文字时，可以直接按 Enter 保存。",
+                    note: "已选中文字或附带画面时，可以直接按 Enter 保存。",
+                  },
+                  {
+                    keys: ["Alt + S"],
+                    label: "附带或移除当前窗口画面",
+                    note: "不离开键盘即可抓下当前 PPT / 视频画面；再按一次移除，也可直接 Ctrl + V 贴图。",
+                  },
+                  {
+                    keys: ["Alt + X"],
+                    label: "移除附带的来源和选中文字",
+                    note: "记录与当前屏幕无关的灵感或杂念时，一键脱钩为纯文字记录。",
                   },
                   {
                     keys: ["? / ! / ~"],
                     label: "用符号记录想法",
-                    note: "选中文字后，输入 ? 表示有疑问，! 表示出乎意料，~ 表示有联想。按 Enter 保存。",
+                    note: "选中文字或附带画面后，输入 ? 表示有疑问，! 表示出乎意料，~ 表示有联想。按 Enter 保存。",
                   },
                   {
                     keys: ["Shift + Enter"],
@@ -852,10 +940,6 @@ export function SettingsTabView({
                     keys: ["Esc"],
                     label: "关闭捕获窗并丢弃草稿",
                     note: "点窗外或 10 秒无操作也会收起窗口，草稿会保留 3 分钟。",
-                  },
-                  {
-                    keys: ["点击左下角的 ×"],
-                    label: "移除附带的来源和选中文字",
                   },
                 ]}
               />
