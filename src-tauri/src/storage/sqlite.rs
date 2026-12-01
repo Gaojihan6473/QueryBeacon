@@ -4,10 +4,12 @@ use crate::models::{
 };
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+#[cfg(test)]
 use uuid::Uuid;
 
 const BEACON_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -30,6 +32,7 @@ pub enum StorageError {
 struct DeletedBeacon {
     id: i64,
     deadline: Instant,
+    image_path: Option<String>,
     beacon: Vec<Value>,
     analyses: Vec<Vec<Value>>,
 }
@@ -172,16 +175,28 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn insert_beacon(
         &self,
         raw_input: &str,
         ctx: &CaptureSessionContext,
         status: &str,
     ) -> Result<i64, StorageError> {
+        let uuid = Uuid::new_v4().to_string();
+        self.insert_beacon_with_image(&uuid, raw_input, ctx, None, status)
+    }
+
+    pub fn insert_beacon_with_image(
+        &self,
+        uuid: &str,
+        raw_input: &str,
+        ctx: &CaptureSessionContext,
+        image_path: Option<&str>,
+        status: &str,
+    ) -> Result<i64, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let now = Utc::now().timestamp_millis();
-        let expires_at = now + 14 * 24 * 60 * 60 * 1000;
-        let uuid = Uuid::new_v4().to_string();
+        let expires_at = now + BEACON_TTL_MS;
         let input_mode = classify_input_mode(raw_input);
 
         conn.execute(
@@ -189,13 +204,14 @@ impl Database {
                 uuid, raw_input, input_mode, context_source, context_text, image_path,
                 source_app, source_title, source_anchor, status, discard_reason, cluster_id,
                 created_at, analyzed_at, reviewed_at, expires_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, NULL, NULL, ?10, NULL, NULL, ?11)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, NULL, NULL, ?12)",
             params![
                 uuid,
                 raw_input,
                 input_mode,
                 ctx.source.as_db_str(),
                 ctx.context_text,
+                image_path,
                 ctx.source_app,
                 ctx.source_title,
                 ctx.source_anchor,
@@ -237,7 +253,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let next: Option<QueuedBeacon> = conn
             .query_row(
-                "SELECT id, raw_input, input_mode, context_source, context_text, pending_hint
+                "SELECT id, raw_input, input_mode, context_source, context_text, image_path, pending_hint
                  FROM beacons
                  WHERE status = 'queued'
                  ORDER BY created_at ASC
@@ -250,7 +266,8 @@ impl Database {
                         input_mode: row.get(2)?,
                         context_source: row.get(3)?,
                         context_text: row.get(4)?,
-                        user_hint: row.get(5)?,
+                        image_path: row.get(5)?,
+                        user_hint: row.get(6)?,
                     })
                 },
             )
@@ -263,6 +280,137 @@ impl Database {
             )?;
         }
         Ok(next)
+    }
+
+    pub fn mark_beacon_ready_without_analysis(&self, beacon_id: i64) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
+        let updated = conn.execute(
+            "UPDATE beacons
+             SET status = 'ready',
+                 pending_hint = NULL,
+                 expires_at = CASE WHEN expires_at < ?1 THEN ?1 ELSE expires_at END
+             WHERE id = ?2 AND status = 'processing'",
+            params![next_expires_at, beacon_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn promote_queued_to_ready_without_llm(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
+        let changed = conn.execute(
+            "UPDATE beacons
+             SET status = 'ready',
+                 pending_hint = NULL,
+                 expires_at = CASE WHEN expires_at < ?1 THEN ?1 ELSE expires_at END
+             WHERE status = 'queued'",
+            params![next_expires_at],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn peek_next_ready_without_analysis(
+        &self,
+        skip_ids: &[i64],
+    ) -> Result<Option<QueuedBeacon>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT b.id, b.raw_input, b.input_mode, b.context_source, b.context_text, b.image_path, b.pending_hint
+             FROM beacons b
+             WHERE b.status = 'ready'
+               AND NOT EXISTS (
+                   SELECT 1 FROM beacon_analyses a WHERE a.beacon_id = b.id
+               )
+             ORDER BY b.created_at DESC, b.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(QueuedBeacon {
+                id: row.get(0)?,
+                raw_input: row.get(1)?,
+                input_mode: row.get(2)?,
+                context_source: row.get(3)?,
+                context_text: row.get(4)?,
+                image_path: row.get(5)?,
+                user_hint: row.get(6)?,
+            })
+        })?;
+        for row in rows {
+            let item = row?;
+            if !skip_ids.contains(&item.id) {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn attach_analysis_preserving_status(
+        &self,
+        beacon_id: i64,
+        output: &AnalysisOutput,
+        model_used: &str,
+        total_tokens: i64,
+        user_hint: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let core_json = serde_json::to_string(&output.core_insights)?;
+        let modules_json = serde_json::to_string(&output.modules)?;
+        let tags_json = serde_json::to_string(&output.topic_tags)?;
+        let cleaned_hint = user_hint.map(str::trim).filter(|s| !s.is_empty());
+
+        let tx = conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM beacons WHERE id = ?1",
+                params![beacon_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+
+        let existing_analyses: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM beacon_analyses WHERE beacon_id = ?1",
+            params![beacon_id],
+            |r| r.get(0),
+        )?;
+        if existing_analyses > 0 {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "UPDATE beacons
+             SET analyzed_at = ?1,
+                 pending_hint = NULL
+             WHERE id = ?2",
+            params![now, beacon_id],
+        )?;
+
+        tx.execute(
+            "INSERT INTO beacon_analyses (
+                beacon_id, version, user_hint, restored_question, hook_sentence,
+                core_insights_json, modules_json, topic_tags_json, model_used, total_tokens, created_at
+            ) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                beacon_id,
+                cleaned_hint,
+                output.restored_question,
+                output.hook_sentence,
+                core_json,
+                modules_json,
+                tags_json,
+                model_used,
+                total_tokens,
+                now,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn mark_beacon_ready(
@@ -368,12 +516,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let now = Utc::now().timestamp_millis();
         let next_expires_at = now + BEACON_TTL_MS;
-        let has_analysis: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM beacon_analyses WHERE beacon_id = ?1",
-            params![beacon_id],
-            |r| r.get(0),
-        )?;
-        let next_status = if has_analysis > 0 { "ready" } else { "queued" };
+        let next_status = "ready";
         let affected = conn.execute(
             "UPDATE beacons SET status = ?1, discard_reason = NULL, reviewed_at = NULL, expires_at = ?2 WHERE id = ?3",
             params![next_status, next_expires_at, beacon_id],
@@ -464,7 +607,7 @@ impl Database {
         Ok(changed)
     }
 
-    pub fn delete_beacon(&self, beacon_id: i64) -> Result<Instant, StorageError> {
+    pub fn delete_beacon(&self, beacon_id: i64) -> Result<(Instant, Option<String>), StorageError> {
         let mut deleted = self
             .deleted_beacon
             .lock()
@@ -477,6 +620,14 @@ impl Database {
                 .map(|index| row.get(index))
                 .collect()
         };
+        let image_path: Option<String> = tx
+            .query_row(
+                "SELECT image_path FROM beacons WHERE id = ?1",
+                [beacon_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         let beacon = tx
             .query_row("SELECT * FROM beacons WHERE id = ?1", [beacon_id], read_row)
             .optional()?
@@ -489,14 +640,16 @@ impl Database {
         tx.execute("DELETE FROM beacons WHERE id = ?1", [beacon_id])?;
         tx.commit()?;
 
+        let superseded_image = deleted.as_ref().and_then(|item| item.image_path.clone());
         let deadline = Instant::now() + DELETE_UNDO_WINDOW;
         *deleted = Some(DeletedBeacon {
             id: beacon_id,
             deadline,
+            image_path,
             beacon,
             analyses,
         });
-        Ok(deadline)
+        Ok((deadline, superseded_image))
     }
 
     pub fn undo_delete_beacon(&self, beacon_id: i64) -> Result<bool, StorageError> {
@@ -537,14 +690,43 @@ impl Database {
         Ok(queued)
     }
 
-    pub fn discard_delete_undo(&self, deadline: Instant) {
+    pub fn discard_delete_undo(&self, deadline: Instant) -> Option<String> {
         if let Ok(mut deleted) = self.deleted_beacon.lock() {
             if deleted
                 .as_ref()
                 .is_some_and(|item| item.deadline == deadline)
             {
-                *deleted = None;
+                return deleted.take().and_then(|item| item.image_path);
             }
+        }
+        None
+    }
+
+    pub fn list_all_image_paths(&self) -> Result<HashSet<String>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT image_path FROM beacons WHERE image_path IS NOT NULL AND image_path != ''",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut paths = HashSet::new();
+        for item in rows {
+            paths.insert(item?);
+        }
+        Ok(paths)
+    }
+
+    pub fn get_beacon_image_path(&self, beacon_id: i64) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let path: Option<Option<String>> = conn
+            .query_row(
+                "SELECT image_path FROM beacons WHERE id = ?1",
+                params![beacon_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match path {
+            Some(inner) => Ok(inner.filter(|s| !s.trim().is_empty())),
+            None => Err(StorageError::NotFound),
         }
     }
 
@@ -553,7 +735,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT
                 b.id, b.uuid, b.status, b.discard_reason, b.raw_input, b.user_note,
-                b.context_source, b.context_text, b.source_app, b.source_title,
+                b.context_source, b.context_text, b.image_path, b.source_app, b.source_title,
                 b.source_anchor, b.created_at, b.analyzed_at, b.reviewed_at,
                 a.restored_question, a.hook_sentence, a.core_insights_json,
                 a.modules_json, a.topic_tags_json, a.model_used
@@ -581,7 +763,7 @@ impl Database {
             .query_row(
                 "SELECT
                     b.id, b.uuid, b.status, b.discard_reason, b.raw_input, b.user_note,
-                    b.context_source, b.context_text, b.source_app, b.source_title,
+                    b.context_source, b.context_text, b.image_path, b.source_app, b.source_title,
                     b.source_anchor, b.created_at, b.analyzed_at, b.reviewed_at,
                     a.restored_question, a.hook_sentence, a.core_insights_json,
                     a.modules_json, a.topic_tags_json, a.model_used
@@ -635,11 +817,11 @@ impl Database {
             .query_row(
                 "SELECT
                     b.id, b.uuid, b.raw_input, b.user_note, b.context_source, b.context_text,
-                    b.source_app, b.source_title, b.source_anchor, b.created_at, b.analyzed_at,
-                    b.reviewed_at, a.restored_question, a.hook_sentence, a.core_insights_json,
-                    a.modules_json, a.topic_tags_json, a.model_used
+                    b.image_path, b.source_app, b.source_title, b.source_anchor, b.created_at,
+                    b.analyzed_at, b.reviewed_at, a.restored_question, a.hook_sentence,
+                    a.core_insights_json, a.modules_json, a.topic_tags_json, a.model_used
                  FROM beacons b
-                 JOIN beacon_analyses a ON a.id = (
+                 LEFT JOIN beacon_analyses a ON a.id = (
                     SELECT a2.id FROM beacon_analyses a2
                     WHERE a2.beacon_id = b.id
                     ORDER BY a2.version DESC
@@ -847,11 +1029,11 @@ fn query_cards_by_status(
     let sql = format!(
         "SELECT
             b.id, b.uuid, b.raw_input, b.user_note, b.context_source, b.context_text,
-            b.source_app, b.source_title, b.source_anchor, b.created_at, b.analyzed_at,
-            b.reviewed_at, a.restored_question, a.hook_sentence, a.core_insights_json,
-            a.modules_json, a.topic_tags_json, a.model_used
+            b.image_path, b.source_app, b.source_title, b.source_anchor, b.created_at,
+            b.analyzed_at, b.reviewed_at, a.restored_question, a.hook_sentence,
+            a.core_insights_json, a.modules_json, a.topic_tags_json, a.model_used
          FROM beacons b
-         JOIN beacon_analyses a ON a.id = (
+         LEFT JOIN beacon_analyses a ON a.id = (
             SELECT a2.id FROM beacon_analyses a2
             WHERE a2.beacon_id = b.id
             ORDER BY a2.version DESC
@@ -870,9 +1052,9 @@ fn query_cards_by_status(
 }
 
 fn map_review_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewCardItem> {
-    let core_json: String = row.get(14)?;
-    let modules_json: String = row.get(15)?;
-    let tags_json: String = row.get(16)?;
+    let core_json: Option<String> = row.get(15)?;
+    let modules_json: Option<String> = row.get(16)?;
+    let tags_json: Option<String> = row.get(17)?;
 
     Ok(ReviewCardItem {
         id: row.get(0)?,
@@ -881,25 +1063,35 @@ fn map_review_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewCardIt
         user_note: row.get(3)?,
         context_source: row.get(4)?,
         context_text: row.get(5)?,
-        source_app: row.get(6)?,
-        source_title: row.get(7)?,
-        source_anchor: row.get(8)?,
-        created_at: row.get(9)?,
-        analyzed_at: row.get(10)?,
-        reviewed_at: row.get(11)?,
-        restored_question: row.get(12)?,
-        hook_sentence: row.get(13)?,
-        core_insights: serde_json::from_str(&core_json).unwrap_or_default(),
-        modules: serde_json::from_str(&modules_json).unwrap_or_default(),
-        topic_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-        model_used: row.get(17)?,
+        image_path: row.get(6)?,
+        source_app: row.get(7)?,
+        source_title: row.get(8)?,
+        source_anchor: row.get(9)?,
+        created_at: row.get(10)?,
+        analyzed_at: row.get(11)?,
+        reviewed_at: row.get(12)?,
+        restored_question: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+        hook_sentence: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+        core_insights: core_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default(),
+        modules: modules_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default(),
+        topic_tags: tags_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default(),
+        model_used: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
     })
 }
 
 fn map_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BeaconRecordItem> {
-    let core_json: Option<String> = row.get(16)?;
-    let modules_json: Option<String> = row.get(17)?;
-    let tags_json: Option<String> = row.get(18)?;
+    let core_json: Option<String> = row.get(17)?;
+    let modules_json: Option<String> = row.get(18)?;
+    let tags_json: Option<String> = row.get(19)?;
 
     let core_insights = core_json
         .as_deref()
@@ -923,18 +1115,19 @@ fn map_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BeaconRecordItem>
         user_note: row.get(5)?,
         context_source: row.get(6)?,
         context_text: row.get(7)?,
-        source_app: row.get(8)?,
-        source_title: row.get(9)?,
-        source_anchor: row.get(10)?,
-        created_at: row.get(11)?,
-        analyzed_at: row.get(12)?,
-        reviewed_at: row.get(13)?,
-        restored_question: row.get(14)?,
-        hook_sentence: row.get(15)?,
+        image_path: row.get(8)?,
+        source_app: row.get(9)?,
+        source_title: row.get(10)?,
+        source_anchor: row.get(11)?,
+        created_at: row.get(12)?,
+        analyzed_at: row.get(13)?,
+        reviewed_at: row.get(14)?,
+        restored_question: row.get(15)?,
+        hook_sentence: row.get(16)?,
         core_insights,
         modules,
         topic_tags,
-        model_used: row.get(19)?,
+        model_used: row.get(20)?,
     })
 }
 
@@ -954,6 +1147,7 @@ mod tests {
             source_title: "Paper".to_string(),
             source_anchor: Some("https://example.com".to_string()),
             open_latency_ms: 18,
+            ..Default::default()
         };
 
         let id = db
@@ -1104,7 +1298,7 @@ mod tests {
         db.mark_archived(id, DiscardReason::LowValue)
             .expect("archive");
         let before = db.get_record_by_id(id).expect("before");
-        let deadline = db.delete_beacon(id).expect("delete");
+        let (deadline, _) = db.delete_beacon(id).expect("delete");
         assert!(db.list_all_records().expect("list").is_empty());
         assert!(!db.undo_delete_beacon(id).expect("undo"));
         let restored = db.get_record_by_id(id).expect("restored");
@@ -1122,8 +1316,8 @@ mod tests {
             Err(StorageError::DeleteUndoUnavailable)
         ));
 
-        let next_deadline = db.delete_beacon(id).expect("delete again");
-        db.discard_delete_undo(deadline);
+        let (next_deadline, _) = db.delete_beacon(id).expect("delete again");
+        assert!(db.discard_delete_undo(deadline).is_none());
         assert!(!db.undo_delete_beacon(id).expect("undo still available"));
         db.delete_beacon(id).expect("delete for expiry");
         {
@@ -1185,6 +1379,7 @@ mod tests {
             source_title: "Report".to_string(),
             source_anchor: None,
             open_latency_ms: 10,
+            ..Default::default()
         };
         db.insert_beacon("", &ctx, "queued").expect("zero");
         let first = db.claim_next_queued().expect("claim1").expect("item1");
@@ -1246,5 +1441,71 @@ mod tests {
         assert_eq!(expired, 1);
         let rec = db.get_record_by_id(id).expect("get expired");
         assert_eq!(rec.status, "expired");
+    }
+
+    #[test]
+    fn local_only_ready_cards_and_in_place_backfill_work() {
+        let db = Database::open_in_memory("C:\\tmp\\qb".to_string()).expect("open db");
+        let ctx = CaptureSessionContext::default();
+
+        // 1. 无 AI 配置时直接写入 ready 也能被待批阅与单卡查询读取
+        let local_id = db
+            .insert_beacon("离线速记想法", &ctx, "ready")
+            .expect("insert ready");
+        let archived_id = db
+            .insert_beacon("已阅历史速记", &ctx, "ready")
+            .expect("insert archived");
+        db.mark_archived(archived_id, DiscardReason::LowValue)
+            .expect("archive");
+
+        // 2. 滞留 queued 在无 AI 模式下可顺滑放行到 ready
+        let queued_id = db
+            .insert_beacon("滞留排队记录", &ctx, "queued")
+            .expect("insert queued");
+        assert_eq!(
+            db.promote_queued_to_ready_without_llm().expect("promote"),
+            1
+        );
+
+        let cards = db.list_ready_cards().expect("list ready");
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().all(|c| c.hook_sentence.is_empty()));
+        assert_eq!(
+            db.get_ready_card_by_id(local_id)
+                .expect("get card")
+                .raw_input,
+            "离线速记想法"
+        );
+
+        // 3. 补填 Key 后仅原位补算仍在 ready 中且无分析的卡片，不碰已 archived 的历史记录
+        let first_pending = db
+            .peek_next_ready_without_analysis(&[])
+            .expect("peek")
+            .expect("some");
+        assert_eq!(first_pending.id, queued_id);
+        let analysis = AnalysisOutput {
+            restored_question: "滞留排队记录".to_string(),
+            hook_sentence: "补算后的核心线索".to_string(),
+            core_insights: vec!["具体启发点".to_string()],
+            modules: vec![],
+            topic_tags: vec!["速记".to_string()],
+        };
+        assert!(db
+            .attach_analysis_preserving_status(queued_id, &analysis, "deepseek-flash", 80, None)
+            .expect("attach"));
+        // 补算期间若用户刚把卡片归档，不应把状态强拉回 ready
+        db.mark_archived(local_id, DiscardReason::LowValue)
+            .expect("archive during backfill");
+        assert!(db
+            .attach_analysis_preserving_status(local_id, &analysis, "deepseek-flash", 70, None)
+            .expect("attach preserving status"));
+        assert_eq!(
+            db.get_record_by_id(local_id).expect("get").status,
+            "archived"
+        );
+        assert!(db
+            .peek_next_ready_without_analysis(&[])
+            .expect("peek none")
+            .is_none());
     }
 }

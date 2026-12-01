@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 const CF_UNICODETEXT: u32 = 13;
-const MAX_BACKUP_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_BACKUP_BYTES: usize = 4 * 1024 * 1024;
 const COPY_TIMEOUT: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -36,6 +36,29 @@ impl Drop for Clipboard {
 }
 
 struct GlobalBuffer(HGLOBAL);
+
+impl GlobalBuffer {
+    fn copy_bytes(bytes: &[u8]) -> Option<Self> {
+        let buffer = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }.ok()?);
+        let locked = LockedBuffer::lock(buffer.0)?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.1, bytes.len()) };
+        drop(locked);
+        Some(buffer)
+    }
+
+    fn snapshot_format(format: u32, remaining: &mut usize) -> Option<Self> {
+        let data = HGLOBAL(unsafe { GetClipboardData(format) }.ok()?.0);
+        let size = unsafe { GlobalSize(data) };
+        if size == 0 || size > *remaining {
+            return None;
+        }
+        let source = LockedBuffer::lock(data)?;
+        let bytes = unsafe { std::slice::from_raw_parts(source.1, size) };
+        let copy = Self::copy_bytes(bytes)?;
+        *remaining -= size;
+        Some(copy)
+    }
+}
 
 impl Drop for GlobalBuffer {
     fn drop(&mut self) {
@@ -60,27 +83,40 @@ impl Drop for LockedBuffer {
     }
 }
 
-fn is_supported_format(format: u32) -> bool {
-    // These standard formats use movable global memory. GDI handles, private
-    // formats and OLE objects require separate ownership rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FormatKind {
+    Flat,
+    OleBookkeeping,
+    Unsupported,
+}
+
+pub(super) fn format_kind(format: u32) -> FormatKind {
+    // These standard formats use movable global memory. GDI handles and
+    // application objects require separate ownership rules.
     if matches!(format, 1 | 7 | CF_UNICODETEXT | 16) {
-        return true;
+        return FormatKind::Flat;
     }
     if format < 0xC000 {
-        return false;
+        return FormatKind::Unsupported;
     }
-    let mut name = [0u16; 64];
+    let mut name = [0u16; 96];
     let len = unsafe { GetClipboardFormatNameW(format, &mut name) };
-    len > 0
-        && matches!(
-            String::from_utf16_lossy(&name[..len as usize]).as_str(),
-            "HTML Format"
-                | "Rich Text Format"
-                | "Rich Text Format Without Objects"
-                | "ExcludeClipboardContentFromMonitorProcessing"
-                | "CanIncludeInClipboardHistory"
-                | "CanUploadToCloudClipboard"
-        )
+    if len <= 0 {
+        return FormatKind::Unsupported;
+    }
+    match String::from_utf16_lossy(&name[..len as usize]).as_str() {
+        "HTML Format"
+        | "Rich Text Format"
+        | "Rich Text Format Without Objects"
+        | "ExcludeClipboardContentFromMonitorProcessing"
+        | "CanIncludeInClipboardHistory"
+        | "CanUploadToCloudClipboard"
+        | "Chromium Web Custom MIME Data Format"
+        | "Chromium internal source RFH token"
+        | "Chromium internal source URL" => FormatKind::Flat,
+        "DataObject" | "Ole Private Data" => FormatKind::OleBookkeeping,
+        _ => FormatKind::Unsupported,
+    }
 }
 
 struct ClipboardSnapshot {
@@ -90,8 +126,10 @@ struct ClipboardSnapshot {
 }
 
 impl ClipboardSnapshot {
-    fn read(_clipboard: &Clipboard) -> Option<Self> {
+    fn read(window: HWND) -> Option<Self> {
+        let mut clipboard = Clipboard::open(window)?;
         let mut formats = Vec::new();
+        let mut is_ole = false;
         let mut format = 0;
         loop {
             unsafe { SetLastError(ERROR_SUCCESS) };
@@ -102,36 +140,56 @@ impl ClipboardSnapshot {
                 }
                 break;
             }
-            if !is_supported_format(format) {
-                return None;
+            match format_kind(format) {
+                FormatKind::Flat => formats.push(format),
+                FormatKind::OleBookkeeping => is_ole = true,
+                FormatKind::Unsupported => return None,
             }
-            formats.push(format);
         }
 
+        let mut ole_data = if is_ole {
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            let owner = unsafe { GetClipboardOwner() }.unwrap_or_default();
+            drop(clipboard);
+            let data = super::ole_clipboard::copy_flat_formats(formats.clone())?;
+            // Delayed rendering or another copy may have changed the clipboard
+            // while the OLE worker was collecting its formats.
+            let reopened = Clipboard::open(window)?;
+            if unsafe { GetClipboardSequenceNumber() } != sequence
+                || unsafe { GetClipboardOwner() }.unwrap_or_default() != owner
+            {
+                return None;
+            }
+            clipboard = reopened;
+            data
+        } else {
+            Vec::new()
+        };
+
         // Stage all the data and allocations before simulating a key press.
-        let mut remaining = MAX_BACKUP_BYTES;
+        let mut remaining =
+            MAX_BACKUP_BYTES - ole_data.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
         let formats = formats
             .into_iter()
             .map(|format| {
-                let data = HGLOBAL(unsafe { GetClipboardData(format) }.ok()?.0);
-                let size = unsafe { GlobalSize(data) };
-                if size == 0 || size > remaining {
-                    return None;
-                }
-                let copy = GlobalBuffer(unsafe { GlobalAlloc(GMEM_MOVEABLE, size) }.ok()?);
-                let source = LockedBuffer::lock(data)?;
-                let target = LockedBuffer::lock(copy.0)?;
-                unsafe { std::ptr::copy_nonoverlapping(source.1, target.1, size) };
-                remaining -= size;
-                drop(target);
+                let copy = if let Some(index) = ole_data.iter().position(|(id, _)| *id == format) {
+                    let (_, bytes) = ole_data.swap_remove(index);
+                    GlobalBuffer::copy_bytes(&bytes)?
+                } else {
+                    // Windows synthesizes standard text aliases that the OLE
+                    // source may omit from its own format enumeration.
+                    GlobalBuffer::snapshot_format(format, &mut remaining)?
+                };
                 Some((format, copy))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Self {
+        let snapshot = Self {
             sequence: unsafe { GetClipboardSequenceNumber() },
             owner: unsafe { GetClipboardOwner() }.unwrap_or_default(),
             formats,
-        })
+        };
+        drop(clipboard);
+        Some(snapshot)
     }
 
     fn restore(self, _clipboard: &Clipboard) {
@@ -198,9 +256,7 @@ pub(super) fn probe(source: HWND, clipboard_window: HWND, max_chars: usize) -> O
         return None;
     }
     let copy_epoch = crate::os::hotkey::physical_copy_epoch();
-    let clipboard = Clipboard::open(clipboard_window)?;
-    let backup = ClipboardSnapshot::read(&clipboard)?;
-    drop(clipboard);
+    let backup = ClipboardSnapshot::read(clipboard_window)?;
 
     if [VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
         .iter()

@@ -253,6 +253,89 @@ body,
   cursor: not-allowed;
 }
 
+/* AI 线索标签：无框纸墨纯文字，悬停与激活态以暖琥珀色与细下划线柔和反馈 */
+.qb-topic-tag {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.5px;
+  padding: 1px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition:
+    color 150ms var(--ease-snappy),
+    text-decoration-color 150ms var(--ease-snappy);
+}
+
+.qb-topic-tag-hash {
+  opacity: 0.65;
+  transition: color 150ms var(--ease-snappy), opacity 150ms var(--ease-snappy);
+}
+
+.qb-topic-tag:hover,
+.qb-topic-tag:focus-visible {
+  color: var(--text-primary);
+  text-decoration-color: var(--status-ready-border);
+  outline: none;
+}
+
+.qb-topic-tag:hover .qb-topic-tag-hash,
+.qb-topic-tag:focus-visible .qb-topic-tag-hash {
+  color: var(--accent-beacon);
+  opacity: 0.95;
+}
+
+.qb-topic-tag[data-active="true"] {
+  color: var(--status-ready-fg);
+  font-weight: 500;
+  text-decoration-color: var(--accent-beacon);
+}
+
+.qb-topic-tag[data-active="true"] .qb-topic-tag-hash {
+  color: var(--accent-beacon);
+  opacity: 1;
+}
+
+/* 全部记录搜索框聚焦与标签填入微光反馈 */
+.qb-search-box {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  transition:
+    border-color 160ms var(--ease-snappy),
+    box-shadow 160ms var(--ease-snappy),
+    background-color 160ms var(--ease-snappy);
+}
+
+.qb-search-box:focus-within {
+  border-color: var(--border-float);
+  background-color: var(--bg-elevated);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .qb-search-box.qb-search-flash {
+    animation: qbSearchFlash 520ms var(--ease-snappy);
+  }
+}
+
+@keyframes qbSearchFlash {
+  0% {
+    border-color: var(--status-ready-border);
+    box-shadow: 0 0 0 2px var(--accent-beacon-glow);
+    background-color: var(--bg-elevated);
+  }
+  100% {
+    border-color: var(--border-hairline);
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
 /* 右缘气泡展开/收回与拖动物理反馈 */
 .qb-bubble-shell {
   transform-origin: calc(100% + 14px) 50%;
@@ -350,7 +433,7 @@ body,
   translate: 0 -3px;
 }
 
-.qb-capture-selection[data-expanded="true"] .qb-capture-selection-preview {
+.qb-capture-selection[data-expanded="true"] > div > .qb-capture-selection-preview {
   opacity: 1;
   translate: 0 0;
 }
@@ -364,7 +447,7 @@ body,
     transition: opacity 120ms ease-out, translate 180ms var(--ease-snappy);
   }
 
-  .qb-capture-selection[data-expanded="true"] .qb-capture-selection-preview {
+  .qb-capture-selection[data-expanded="true"] > div > .qb-capture-selection-preview {
     transition-delay: 30ms, 0ms;
   }
 

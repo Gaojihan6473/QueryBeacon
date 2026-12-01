@@ -4,14 +4,14 @@
 
 ## 下载与安装
 
-支持 Windows 10（19041 或更新版本）和 Windows 11 的 x64 电脑。从发布页的 **Assets** 下载 `QueryBeacon_0.1.2_x64-setup.exe` 并运行。首次安装时，如果电脑缺少 WebView2，安装程序会尝试联网下载。[下载 v0.1.2 Windows 试用版](https://github.com/Gaojihan6473/QueryBeacon/releases/tag/v0.1.2)
+支持 Windows 10（19041 或更新版本）和 Windows 11 的 x64 电脑。从发布页的 **Assets** 下载 `QueryBeacon_0.1.3_x64-setup.exe` 并运行。首次安装时，如果电脑缺少 WebView2，安装程序会尝试联网下载。[下载 v0.1.3 Windows 试用版](https://github.com/Gaojihan6473/QueryBeacon/releases/tag/v0.1.3)
 
 带中文字幕和旁白的演示视频可在首轮试用版的 **Assets** 中找到。[查看 v0.1.0 演示视频](https://github.com/Gaojihan6473/QueryBeacon/releases/tag/v0.1.0)
 
 ## 记录第一条疑问
 
 1. 在浏览器或编辑器里选中一段文字。双击键盘右侧的 `Alt`，也可以点击屏幕右缘的信标。
-2. 输入一句疑问，再按 `Enter` 保存。捕获窗内点击「已附带选区」可核对文字，点 `×` 可以移除。
+2. 输入一句疑问，再按 `Enter` 保存。捕获窗内点击「已附带选区」可核对文字，点 `×` 可以移除。也可以点击「附带画面」或相机图标，留下当时的画面，并在预览里裁剪需要的区域。
 3. 在捕获窗右上角打开主面板。AI 整理完成后可在 **待批阅** 查看自己的原话和选区。点击正文即可修改，改动会自动保存。点击 **查看 AI 辅助线索**，或按空格展开。选择 **存为笔记**，即可导出为本地 Markdown 文件。
 
 ## 配置 AI 和笔记目录

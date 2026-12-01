@@ -8,11 +8,13 @@ mod storage;
 
 use crate::commands::{AppState, WindowDragState};
 use crate::engine::{queue, reveal_gate};
-use crate::models::{CaptureOpenedPayload, CaptureSessionContext, ReviewTab};
+use crate::models::{CaptureOpenedPayload, CaptureSessionContext, ContextSource, ReviewTab};
+use crate::os::context::screenshot::{self, CaptureScreenshotState, CapturedImage};
 use crate::os::edge_probe::{self, EdgeProbeEvent, CAPTURE_OPEN};
 use crate::os::focus;
 use crate::os::hotkey::{self, CAPTURE_PAUSED};
 use crate::os::window_chrome;
+use crate::storage::attachments;
 use crate::storage::sqlite::Database;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -43,6 +45,7 @@ pub(crate) const CAPTURE_PAD_BOTTOM: f64 = 32.0;
 pub(crate) const CAPTURE_DEFAULT_CARD_H: f64 = 106.0;
 // Full scroll area plus the 8px gap above the preview.
 const CAPTURE_SELECTION_PREVIEW_SPACE: f64 = 104.0;
+const CAPTURE_IMAGE_PREVIEW_SPACE: f64 = 82.0;
 
 pub(crate) fn position_edge_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window("beacon-edge") else {
@@ -84,7 +87,7 @@ pub(crate) fn position_capture_window(app: &AppHandle, card_height: f64) {
     };
     window_chrome::strip_transparent_window_frame(&win);
 
-    let clamped_card_h = card_height.clamp(84.0, 220.0);
+    let clamped_card_h = card_height.clamp(84.0, 460.0);
     let win_logical_h = clamped_card_h + CAPTURE_PAD_TOP + CAPTURE_PAD_BOTTOM;
     let ratio = edge_probe::get_edge_anchor_y_ratio();
 
@@ -93,7 +96,9 @@ pub(crate) fn position_capture_window(app: &AppHandle, card_height: f64) {
         let win_w = (CAPTURE_WIN_LOGICAL_W * scale).round() as i32;
         let win_h = (win_logical_h * scale).round() as i32;
         let anchor_y = work.top + (work.height() as f64 * ratio).round() as i32;
-        let card_center_offset = ((CAPTURE_PAD_TOP + clamped_card_h / 2.0) * scale).round() as i32;
+        // 卡片在透明窗内顶部锚定，打开时以默认卡片中心对齐右缘停靠小块
+        let card_center_offset =
+            ((CAPTURE_PAD_TOP + CAPTURE_DEFAULT_CARD_H / 2.0) * scale).round() as i32;
         let x = work.right - win_w;
         let y =
             (anchor_y - card_center_offset).clamp(work.top, (work.bottom - win_h).max(work.top));
@@ -112,7 +117,7 @@ pub(crate) fn position_capture_window(app: &AppHandle, card_height: f64) {
         let origin_y = pos.y as f64 / scale;
 
         let x = origin_x + logical_w - CAPTURE_WIN_LOGICAL_W;
-        let y = origin_y + logical_h * ratio - (CAPTURE_PAD_TOP + clamped_card_h / 2.0);
+        let y = origin_y + logical_h * ratio - (CAPTURE_PAD_TOP + CAPTURE_DEFAULT_CARD_H / 2.0);
         let _ = win.set_size(LogicalSize::new(CAPTURE_WIN_LOGICAL_W, win_logical_h));
         let _ = win.set_position(LogicalPosition::new(x, y));
     }
@@ -157,7 +162,7 @@ pub(crate) fn trigger_capture(app: &AppHandle, state: &AppState) {
     let request = CaptureRequest;
 
     if is_app_window_foreground(app, "beacon-review") {
-        show_capture(app, state, CaptureSessionContext::default(), start);
+        show_capture(app, state, CaptureSessionContext::default(), None, start);
         return;
     }
 
@@ -191,20 +196,38 @@ pub(crate) fn trigger_capture(app: &AppHandle, state: &AppState) {
             clipboard_hwnd,
             &settings,
         );
+        // 隐私黑名单进程、本应用窗口或无效句柄绝不预缓截图，仅在用户主动触发后可按需挂载
+        let staged_screenshot = if prev_raw != 0 && ctx.source != ContextSource::PrivacyBlocked {
+            screenshot::capture_window_jpeg(prev_raw)
+        } else {
+            None
+        };
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             let _request = request;
             let state = handle.state::<AppState>();
             if !CAPTURE_PAUSED.load(Ordering::Acquire) {
-                show_capture(&handle, &state, ctx, start);
+                show_capture(&handle, &state, ctx, staged_screenshot, start);
             }
         });
     });
 }
 
-fn show_capture(app: &AppHandle, state: &AppState, mut ctx: CaptureSessionContext, start: Instant) {
+fn show_capture(
+    app: &AppHandle,
+    state: &AppState,
+    mut ctx: CaptureSessionContext,
+    staged_screenshot: Option<CapturedImage>,
+    start: Instant,
+) {
     let latency = start.elapsed().as_millis() as u64;
     ctx.open_latency_ms = latency;
+
+    if let Ok(mut shot) = state.capture_screenshot.lock() {
+        // 保留草稿暂存期已附带的图片（如有），同时刷新本次触发的最新窗口预缓帧
+        shot.staged_window = staged_screenshot;
+        commands::sync_screenshot_meta(&mut ctx, &shot);
+    }
 
     if let Ok(mut guard) = state.current_capture.lock() {
         *guard = ctx.clone();
@@ -218,6 +241,8 @@ fn show_capture(app: &AppHandle, state: &AppState, mut ctx: CaptureSessionContex
 
     let selection_preview_space = if ctx.selection_text().is_some() {
         CAPTURE_SELECTION_PREVIEW_SPACE
+    } else if ctx.has_attached_image || ctx.has_staged_screenshot {
+        CAPTURE_IMAGE_PREVIEW_SPACE
     } else {
         0.0
     };
@@ -453,10 +478,11 @@ pub(crate) fn complete_splash_handoff(app: &AppHandle) {
 }
 
 fn prepare_app_state(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let (db_path, default_export) = match std::env::var_os("QUERYBEACON_TEST_DATA_DIR") {
+    let (data_dir, db_path, default_export) = match std::env::var_os("QUERYBEACON_TEST_DATA_DIR") {
         Some(dir) if !dir.is_empty() => {
             let root = std::path::PathBuf::from(dir);
             (
+                root.clone(),
                 root.join("querybeacon.db"),
                 root.join("export").to_string_lossy().into_owned(),
             )
@@ -470,11 +496,21 @@ fn prepare_app_state(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
                 .join("QueryBeacon")
                 .to_string_lossy()
                 .into_owned();
-            (app_data.join("querybeacon.db"), default_export)
+            (
+                app_data.clone(),
+                app_data.join("querybeacon.db"),
+                default_export,
+            )
         }
     };
 
     let db = Arc::new(Database::open(&db_path, default_export)?);
+    if let Ok(active_paths) = db.list_all_image_paths() {
+        let removed = attachments::cleanup_orphan_attachments(&data_dir, &active_paths);
+        if removed > 0 {
+            tracing::info!("Cleaned {removed} orphan attachment file(s) on startup");
+        }
+    }
     if let Ok(settings) = db.get_settings() {
         CAPTURE_PAUSED.store(settings.capture_paused, Ordering::Release);
         edge_probe::set_edge_anchor_y_ratio(settings.edge_anchor_y_ratio);
@@ -482,8 +518,10 @@ fn prepare_app_state(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
 
     app.manage(AppState {
         db,
+        data_dir,
         queue_notify: Arc::new(Notify::new()),
         current_capture: Mutex::new(CaptureSessionContext::default()),
+        capture_screenshot: Mutex::new(CaptureScreenshotState::default()),
         drag_state: Mutex::new(WindowDragState::default()),
     });
     Ok(())
@@ -520,6 +558,7 @@ pub fn run() {
             queue::spawn_inference_worker(
                 handle.clone(),
                 Arc::clone(db),
+                state.data_dir.clone(),
                 Arc::clone(&state.queue_notify),
             );
             reveal_gate::spawn_reveal_gate_scheduler(handle.clone(), Arc::clone(db));
@@ -584,6 +623,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_capture_context,
             commands::strip_capture_context,
+            commands::attach_capture_screenshot,
+            commands::attach_clipboard_image,
+            commands::crop_capture_screenshot,
+            commands::restore_capture_screenshot,
+            commands::remove_capture_screenshot,
+            commands::get_capture_image_preview,
+            commands::get_beacon_image_data_url,
             commands::submit_beacon,
             commands::escape_to_ai,
             commands::cancel_capture,

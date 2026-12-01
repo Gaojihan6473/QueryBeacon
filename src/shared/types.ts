@@ -8,6 +8,18 @@ export interface CaptureSessionContext {
   sourceTitle: string;
   sourceAnchor: string | null;
   openLatencyMs: number;
+  hasStagedScreenshot?: boolean;
+  hasAttachedImage?: boolean;
+  attachedImageCropped?: boolean;
+  attachedImageWidth?: number | null;
+  attachedImageHeight?: number | null;
+  attachedImageBytes?: number | null;
+}
+
+export interface CaptureImagePreview {
+  context: CaptureSessionContext;
+  dataUrl: string | null;
+  originalDataUrl: string | null;
 }
 
 export interface CaptureOpenedPayload {
@@ -25,7 +37,16 @@ export type BeaconStatus =
   | "exported"
   | "archived";
 
-export type PerspectiveKind = "mechanism" | "challenge" | "history" | "mvp";
+export type PerspectiveKind =
+  | "extend"
+  | "analogy"
+  | "concept"
+  | "action"
+  | "boundary"
+  | "mechanism"
+  | "challenge"
+  | "history"
+  | "mvp";
 
 export interface PerspectiveModule {
   kind: PerspectiveKind;
@@ -40,6 +61,7 @@ export interface ReviewCardItem {
   userNote: string | null;
   contextSource: string;
   contextText: string | null;
+  imagePath: string | null;
   sourceApp: string;
   sourceTitle: string;
   sourceAnchor: string | null;
@@ -63,6 +85,7 @@ export interface BeaconRecordItem {
   userNote: string | null;
   contextSource: string;
   contextText: string | null;
+  imagePath: string | null;
   sourceApp: string;
   sourceTitle: string;
   sourceAnchor: string | null;

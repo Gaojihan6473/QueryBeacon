@@ -3,21 +3,23 @@ use crate::export::escape_hatch;
 use crate::export::markdown::{MarkdownExporter, NoteExporter};
 use crate::llm::client::{is_local_endpoint, LlmClient, LlmError};
 use crate::models::{
-    ApiKeyStatus, AppSettings, BeaconRecordItem, CaptureDragState, CaptureSessionContext,
-    ContextSource, DiscardReason, EdgeStatePayload, EscapeResult, ExportResult, LlmTestResult,
-    ReviewCardItem, ReviewTab, TelemetrySummary,
+    ApiKeyStatus, AppSettings, BeaconRecordItem, CaptureDragState, CaptureImagePreview,
+    CaptureSessionContext, ContextSource, DiscardReason, EdgeStatePayload, EscapeResult,
+    ExportResult, LlmTestResult, ReviewCardItem, ReviewTab, TelemetrySummary,
 };
+use crate::os::context::screenshot::{self, CaptureScreenshotState};
 use crate::os::edge_probe::{self, CAPTURE_OPEN, EDGE_DRAGGING};
 use crate::os::focus;
 use crate::os::hotkey::CAPTURE_PAUSED;
 use crate::os::window_chrome;
-use crate::storage::credentials;
 use crate::storage::sqlite::Database;
+use crate::storage::{attachments, credentials};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DragSession {
@@ -38,9 +40,39 @@ pub struct WindowDragState {
 
 pub struct AppState {
     pub db: Arc<Database>,
+    pub data_dir: PathBuf,
     pub queue_notify: Arc<Notify>,
     pub current_capture: Mutex<CaptureSessionContext>,
+    pub capture_screenshot: Mutex<CaptureScreenshotState>,
     pub drag_state: Mutex<WindowDragState>,
+}
+
+pub(crate) fn sync_screenshot_meta(ctx: &mut CaptureSessionContext, shot: &CaptureScreenshotState) {
+    ctx.has_staged_screenshot = shot.staged_window.is_some();
+    if let Some(ref img) = shot.attached {
+        ctx.has_attached_image = true;
+        ctx.attached_image_cropped = shot.is_cropped;
+        ctx.attached_image_width = Some(img.width);
+        ctx.attached_image_height = Some(img.height);
+        ctx.attached_image_bytes = Some(img.jpeg_bytes.len());
+    } else {
+        ctx.has_attached_image = false;
+        ctx.attached_image_cropped = false;
+        ctx.attached_image_width = None;
+        ctx.attached_image_height = None;
+        ctx.attached_image_bytes = None;
+    }
+}
+
+fn build_capture_image_preview(
+    ctx: CaptureSessionContext,
+    shot: &CaptureScreenshotState,
+) -> CaptureImagePreview {
+    CaptureImagePreview {
+        context: ctx,
+        data_url: shot.attached.as_ref().map(|img| img.to_data_url()),
+        original_data_url: shot.attached_original.as_ref().map(|img| img.to_data_url()),
+    }
 }
 
 const CAPTURE_SNAP_THRESHOLD_LOGICAL: f64 = 48.0;
@@ -101,6 +133,144 @@ pub fn strip_capture_context(state: State<'_, AppState>) -> Result<CaptureSessio
     Ok(guard.clone())
 }
 
+fn has_llm_configured(db: &Database) -> bool {
+    let Ok(settings) = db.get_settings() else {
+        return false;
+    };
+    if is_local_endpoint(&settings.llm_base_url) {
+        return true;
+    }
+    matches!(credentials::load_api_key(), Ok(Some(_)))
+}
+
+#[tauri::command]
+pub fn attach_capture_screenshot(
+    state: State<'_, AppState>,
+) -> Result<CaptureImagePreview, String> {
+    let mut shot = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?;
+    if shot.attached.is_none() {
+        shot.attach_staged()?;
+    }
+    let mut ctx = state
+        .current_capture
+        .lock()
+        .map_err(|_| "Capture state locked".to_string())?;
+    sync_screenshot_meta(&mut ctx, &shot);
+    Ok(build_capture_image_preview(ctx.clone(), &shot))
+}
+
+#[tauri::command]
+pub fn attach_clipboard_image(
+    state: State<'_, AppState>,
+    image_data_url: String,
+) -> Result<CaptureImagePreview, String> {
+    let raw_bytes = attachments::decode_base64_payload(&image_data_url)?;
+    let encoded = screenshot::decode_image_bytes_to_jpeg(&raw_bytes)?;
+    let mut shot = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?;
+    shot.attach_custom(encoded);
+    let mut ctx = state
+        .current_capture
+        .lock()
+        .map_err(|_| "Capture state locked".to_string())?;
+    sync_screenshot_meta(&mut ctx, &shot);
+    Ok(build_capture_image_preview(ctx.clone(), &shot))
+}
+
+#[tauri::command]
+pub fn crop_capture_screenshot(
+    state: State<'_, AppState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<CaptureImagePreview, String> {
+    let mut shot = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?;
+    shot.crop_attached(x, y, width, height)?;
+    let mut ctx = state
+        .current_capture
+        .lock()
+        .map_err(|_| "Capture state locked".to_string())?;
+    sync_screenshot_meta(&mut ctx, &shot);
+    Ok(build_capture_image_preview(ctx.clone(), &shot))
+}
+
+#[tauri::command]
+pub fn restore_capture_screenshot(
+    state: State<'_, AppState>,
+) -> Result<CaptureImagePreview, String> {
+    let mut shot = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?;
+    shot.restore_original()?;
+    let mut ctx = state
+        .current_capture
+        .lock()
+        .map_err(|_| "Capture state locked".to_string())?;
+    sync_screenshot_meta(&mut ctx, &shot);
+    Ok(build_capture_image_preview(ctx.clone(), &shot))
+}
+
+#[tauri::command]
+pub fn remove_capture_screenshot(
+    state: State<'_, AppState>,
+) -> Result<CaptureSessionContext, String> {
+    let mut shot = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?;
+    shot.clear_attached();
+    let mut ctx = state
+        .current_capture
+        .lock()
+        .map_err(|_| "Capture state locked".to_string())?;
+    sync_screenshot_meta(&mut ctx, &shot);
+    Ok(ctx.clone())
+}
+
+#[tauri::command]
+pub fn get_capture_image_preview(
+    state: State<'_, AppState>,
+) -> Result<CaptureImagePreview, String> {
+    let shot = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?;
+    let ctx = state
+        .current_capture
+        .lock()
+        .map_err(|_| "Capture state locked".to_string())?
+        .clone();
+    Ok(build_capture_image_preview(ctx, &shot))
+}
+
+#[tauri::command]
+pub fn get_beacon_image_data_url(
+    state: State<'_, AppState>,
+    beacon_id: i64,
+) -> Result<Option<String>, String> {
+    let Some(rel) = state
+        .db
+        .get_beacon_image_path(beacon_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    match attachments::read_attachment_bytes(&state.data_dir, &rel) {
+        Ok(bytes) => Ok(Some(attachments::encode_jpeg_data_url(&bytes))),
+        Err(_) => Ok(None),
+    }
+}
+
 #[tauri::command]
 pub fn submit_beacon(
     app: AppHandle,
@@ -114,18 +284,50 @@ pub fn submit_beacon(
         .lock()
         .map_err(|_| "Capture state locked".to_string())?
         .clone();
+    let attached_image = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?
+        .attached
+        .clone();
 
-    // 仅当文本与选区现场同时为空时才忽略；已捕获选区时允许零字空回车极速插旗
-    if trimmed.is_empty() && ctx.selection_text().is_none() {
+    // 文本、选区与截图同时为空时才忽略；有选区或有截图时允许零字/单符号极速插旗
+    if trimmed.is_empty() && ctx.selection_text().is_none() && attached_image.is_none() {
         return Ok(());
     }
 
-    state
-        .db
-        .insert_beacon(trimmed, &ctx, "queued")
-        .map_err(|e| e.to_string())?;
+    let uuid = Uuid::new_v4().to_string();
+    let saved_image_path = if let Some(ref img) = attached_image {
+        let rel = attachments::save_jpeg_atomic(&state.data_dir, &uuid, &img.jpeg_bytes)
+            .map_err(|e| format!("保存现场截图失败：{e}"))?;
+        Some(rel)
+    } else {
+        None
+    };
+
+    let llm_ready = has_llm_configured(&state.db);
+    let initial_status = if llm_ready { "queued" } else { "ready" };
+
+    if let Err(err) = state.db.insert_beacon_with_image(
+        &uuid,
+        trimmed,
+        &ctx,
+        saved_image_path.as_deref(),
+        initial_status,
+    ) {
+        if let Some(ref rel) = saved_image_path {
+            attachments::remove_attachment_quietly(&state.data_dir, rel);
+        }
+        return Err(err.to_string());
+    }
+
+    if let Ok(mut shot) = state.capture_screenshot.lock() {
+        shot.clear_all();
+    }
+
     let payload_json = serde_json::json!({
-        "context_source": ctx.source.as_db_str()
+        "context_source": ctx.source.as_db_str(),
+        "has_image": saved_image_path.is_some(),
     })
     .to_string();
     let _ = state.db.record_telemetry(
@@ -135,7 +337,11 @@ pub fn submit_beacon(
     );
 
     // 窗口隐藏交由前端播完收回气泡动效后调 finish_capture_hide(true)，避免动画被截断
-    state.queue_notify.notify_one();
+    if llm_ready {
+        state.queue_notify.notify_one();
+    } else {
+        reveal_gate::evaluate_and_emit(&app, &state.db);
+    }
     let _ = app.emit("beacon:data-changed", ());
     Ok(())
 }
@@ -152,17 +358,41 @@ pub fn escape_to_ai(
         .lock()
         .map_err(|_| "Capture state locked".to_string())?
         .clone();
+    let attached_image = state
+        .capture_screenshot
+        .lock()
+        .map_err(|_| "Screenshot state locked".to_string())?
+        .attached
+        .clone();
     let selection = ctx.selection_text();
-    if raw_input.trim().is_empty() && selection.is_none() {
-        return Err("请输入内容或附带选区".to_string());
+    if raw_input.trim().is_empty() && selection.is_none() && attached_image.is_none() {
+        return Err("请输入内容、附带选区或附带画面".to_string());
     }
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
 
+    let effective_input = if raw_input.trim().is_empty() && selection.is_none() {
+        "（附带了当前画面截图，请在页面粘贴查看）"
+    } else {
+        raw_input.trim()
+    };
     let result =
-        escape_hatch::launch_escape_hatch(&raw_input, selection, &settings.escape_target_url)
+        escape_hatch::launch_escape_hatch(effective_input, selection, &settings.escape_target_url)
             .map_err(|e| e.to_string())?;
 
-    let _ = state.db.insert_beacon(raw_input.trim(), &ctx, "escalated");
+    let uuid = Uuid::new_v4().to_string();
+    let saved_image_path = attached_image.as_ref().and_then(|img| {
+        attachments::save_jpeg_atomic(&state.data_dir, &uuid, &img.jpeg_bytes).ok()
+    });
+    let _ = state.db.insert_beacon_with_image(
+        &uuid,
+        raw_input.trim(),
+        &ctx,
+        saved_image_path.as_deref(),
+        "escalated",
+    );
+    if let Ok(mut shot) = state.capture_screenshot.lock() {
+        shot.clear_all();
+    }
     let _ = state
         .db
         .record_telemetry("capture_escape", Some(capture_duration_ms), None);
@@ -172,12 +402,28 @@ pub fn escape_to_ai(
 }
 
 #[tauri::command]
-pub fn cancel_capture(app: AppHandle) {
+pub fn cancel_capture(app: AppHandle, state: State<'_, AppState>) {
+    if let Ok(mut shot) = state.capture_screenshot.lock() {
+        shot.clear_all();
+    }
     hide_capture_and_restore_focus(&app, false, true);
 }
 
 #[tauri::command]
-pub fn finish_capture_hide(app: AppHandle, flash_edge: bool, restore_focus: Option<bool>) {
+pub fn finish_capture_hide(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    flash_edge: bool,
+    restore_focus: Option<bool>,
+    keep_image_draft: Option<bool>,
+) {
+    if let Ok(mut shot) = state.capture_screenshot.lock() {
+        if keep_image_draft.unwrap_or(false) {
+            shot.staged_window = None;
+        } else {
+            shot.clear_all();
+        }
+    }
     hide_capture_and_restore_focus(&app, flash_edge, restore_focus.unwrap_or(true));
 }
 
@@ -186,7 +432,7 @@ pub fn open_capture_from_edge(app: AppHandle, state: State<'_, AppState>) {
     crate::trigger_capture(&app, &state);
 }
 
-/// 多行输入时按卡片目标高度原子更新 `beacon-capture` 窗口尺寸并保持垂直中心平滑不跳动。
+/// 按卡片目标高度顶部锚定单向扩缩 `beacon-capture` 窗口，避免双向重定位引起 WebView2 跨帧闪跳。
 #[tauri::command]
 pub fn resize_capture_window(app: AppHandle, card_height: f64) {
     let Some(win) = app.get_webview_window("beacon-capture") else {
@@ -200,15 +446,16 @@ pub fn resize_capture_window(app: AppHandle, card_height: f64) {
     };
 
     let scale = win.scale_factor().unwrap_or(1.0);
-    let clamped_card_h = card_height.clamp(84.0, 320.0);
+    let clamped_card_h = card_height.clamp(84.0, 460.0);
     let target_h = ((clamped_card_h + crate::CAPTURE_PAD_TOP + crate::CAPTURE_PAD_BOTTOM) * scale)
         .round() as i32;
     if (target_h - rect.height).abs() <= 1 {
         return;
     }
 
-    let center_y = rect.y + rect.height / 2;
-    let next_y = (center_y - target_h / 2).clamp(work.top, (work.bottom - target_h).max(work.top));
+    // 锁死窗口顶边 rect.y 仅向下生长，仅在将超出屏幕底边时做最小向上避让
+    let max_y = (work.bottom - target_h).max(work.top);
+    let next_y = rect.y.clamp(work.top, max_y);
     let _ = window_chrome::set_window_pos_px(&win, rect.x, next_y, Some((rect.width, target_h)));
 }
 
@@ -416,10 +663,9 @@ pub fn end_capture_drag(
             .clamp(work.top, (work.bottom - rect.height).max(work.top));
         let _ = window_chrome::set_window_pos_px(&win, docked_x, clamped_y, None);
 
-        let pad_t = (crate::CAPTURE_PAD_TOP * scale).round() as i32;
-        let pad_b = (crate::CAPTURE_PAD_BOTTOM * scale).round() as i32;
-        let card_h = (rect.height - pad_t - pad_b).max(60);
-        let card_center_y = clamped_y + pad_t + card_h / 2;
+        let card_center_offset =
+            ((crate::CAPTURE_PAD_TOP + crate::CAPTURE_DEFAULT_CARD_H / 2.0) * scale).round() as i32;
+        let card_center_y = clamped_y + card_center_offset;
         let ratio = (card_center_y - work.top) as f64 / work.height() as f64;
         persist_edge_anchor_ratio(&state.db, ratio);
         crate::position_edge_window(&app);
@@ -598,7 +844,7 @@ pub fn review_export_beacon(
         .map_err(|e| e.to_string())?;
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
 
-    let exporter = MarkdownExporter;
+    let exporter = MarkdownExporter::with_data_dir(state.data_dir.clone());
     let file_path = exporter
         .export_card(
             &card,
@@ -656,9 +902,7 @@ pub fn restore_beacon_to_ready(
         .db
         .restore_beacon_to_ready(beacon_id)
         .map_err(|e| e.to_string())?;
-    if status == "queued" {
-        state.queue_notify.notify_one();
-    }
+    state.queue_notify.notify_one();
     reveal_gate::evaluate_and_emit(&app, &state.db);
     let _ = app.emit("beacon:data-changed", ());
     Ok(status)
@@ -686,14 +930,20 @@ pub fn delete_beacon(
     state: State<'_, AppState>,
     beacon_id: i64,
 ) -> Result<u64, String> {
-    let deadline = state
+    let (deadline, superseded_image) = state
         .db
         .delete_beacon(beacon_id)
         .map_err(|e| e.to_string())?;
+    if let Some(rel) = superseded_image {
+        attachments::remove_attachment_quietly(&state.data_dir, &rel);
+    }
     let db = Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep_until(deadline.into()).await;
-        db.discard_delete_undo(deadline);
+        if let Some(rel) = db.discard_delete_undo(deadline) {
+            attachments::remove_attachment_quietly(&data_dir, &rel);
+        }
     });
     reveal_gate::evaluate_and_emit(&app, &state.db);
     let _ = app.emit("beacon:data-changed", ());
@@ -909,15 +1159,23 @@ pub fn get_api_key_status() -> Result<ApiKeyStatus, String> {
 }
 
 #[tauri::command]
-pub fn save_api_key(state: State<'_, AppState>, api_key: String) -> Result<ApiKeyStatus, String> {
+pub fn save_api_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<ApiKeyStatus, String> {
     let status = credentials::save_api_key(&api_key).map_err(|e| e.to_string())?;
     state.queue_notify.notify_one();
+    let _ = app.emit("beacon:data-changed", ());
     Ok(status)
 }
 
 #[tauri::command]
-pub fn delete_api_key() -> Result<ApiKeyStatus, String> {
-    credentials::delete_api_key().map_err(|e| e.to_string())
+pub fn delete_api_key(app: AppHandle, state: State<'_, AppState>) -> Result<ApiKeyStatus, String> {
+    let status = credentials::delete_api_key().map_err(|e| e.to_string())?;
+    state.queue_notify.notify_one();
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(status)
 }
 
 #[tauri::command]

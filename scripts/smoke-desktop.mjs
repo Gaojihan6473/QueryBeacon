@@ -294,9 +294,9 @@ async function run() {
     const deletedRecordText = "撤销删除冒烟测试记录";
     const deletedRecordNote = "恢复时应保留这条批注";
     const readyRecords = [
-      { text: "已阅提示冒烟测试记录", note: null },
-      { text: "切换记录的第二条正文", note: "第二条的批注" },
-      { text: "切换记录的第三条正文", note: "第三条的批注" },
+      { text: "已阅提示冒烟测试记录", note: null, tags: [] },
+      { text: "切换记录的第二条正文", note: "第二条的批注", tags: ["心流", "认知架构"] },
+      { text: "切换记录的第三条正文", note: "第三条的批注", tags: [] },
     ];
     const db = new DatabaseSync(path.join(tmpDir, "querybeacon.db"));
     try {
@@ -310,10 +310,10 @@ async function run() {
         VALUES (?, ?, 'normal', 'None', '', '', 'ready', ?, ?, ?, ?)`);
       const insertAnalysis = db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
         core_insights_json, modules_json, topic_tags_json, model_used, created_at)
-        VALUES (?, '测试问题', '测试线索', '[]', '[]', '[]', 'smoke', ?)`);
-      for (const [index, { text, note }] of readyRecords.entries()) {
+        VALUES (?, '测试问题', '测试线索', '[]', '[]', ?, 'smoke', ?)`);
+      for (const [index, { text, note, tags }] of readyRecords.entries()) {
         const id = insertReady.run(`smoke-ready-${index}`, text, now - 1000 * (index + 1), now, now + 60_000, note).lastInsertRowid;
-        insertAnalysis.run(id, now);
+        insertAnalysis.run(id, JSON.stringify(tags), now);
       }
     } finally {
       db.close();
@@ -593,7 +593,40 @@ async function run() {
     );
     await review.screenshot("smoke_records.png");
     for (const record of [readyRecords[1], editedThirdRecord]) await verifyRecordSwitch(record);
+    await verifyRecordSwitch(readyRecords[1]);
+    await clickButtonByText("查看 AI 辅助线索");
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('button[data-topic-tag="心流"]'))`),
+      { timeoutMs: 3_000, label: "clickable topic tag in AI insights" },
+    );
+    await review.evalJson(`document.querySelector('button[data-topic-tag="心流"]').click()`);
     const recordsSearch = `document.querySelector('input[placeholder*="搜索记过的问题"]')`;
+    await waitFor(
+      () =>
+        review.evalJson(`(() => {
+          const search = ${recordsSearch};
+          const tagBtn = document.querySelector('button[data-topic-tag="心流"]');
+          const clearBtn = document.querySelector('button[aria-label="清空搜索"]');
+          const items = Array.from(document.querySelectorAll('aside button'));
+          return search?.value === '心流' &&
+            tagBtn?.getAttribute('data-active') === 'true' &&
+            Boolean(clearBtn) &&
+            items.length === 1 &&
+            items[0].textContent.includes(${JSON.stringify(readyRecords[1].text)});
+        })()`),
+      { timeoutMs: 3_000, label: "clicking a topic tag filters records and activates the tag pill" },
+    );
+    await review.evalJson(`document.querySelector('button[data-topic-tag="心流"]').click()`);
+    await waitFor(
+      () =>
+        review.evalJson(`(() => {
+          const search = ${recordsSearch};
+          const items = document.querySelectorAll('aside button');
+          return search?.value === '' && items.length >= 3;
+        })()`),
+      { timeoutMs: 3_000, label: "clicking the active topic tag clears the tag filter" },
+    );
+    console.log("[smoke] Clicking a #tag pill filters and toggles search cleanly.");
     await review.evalJson(`${recordsSearch}.focus()`);
     await review.send("Input.insertText", { text: reviewEditText });
     await waitForBeaconText(reviewEditText);

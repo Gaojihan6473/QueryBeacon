@@ -1,5 +1,5 @@
 use crate::llm::prompts::{build_system_prompt, build_user_prompt, parse_analysis_json};
-use crate::models::{AnalysisOutput, QueuedBeacon};
+use crate::models::{AnalysisOutput, ContextSource, QueuedBeacon};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -12,6 +12,8 @@ pub enum LlmError {
     Http(#[from] reqwest::Error),
     #[error("接口返回状态码 {0}")]
     ApiStatus(u16),
+    #[error("当前模型暂不支持图片输入")]
+    VisionNotSupported,
     #[error("模型输出解析失败：{0}")]
     ParseFailed(String),
 }
@@ -85,16 +87,63 @@ impl ModelOptions {
             thinking: self.thinking,
             messages: vec![ChatMessage {
                 role: "user",
-                content: "Reply OK",
+                content: MessageContent::Text("Reply OK"),
             }],
         }
     }
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum MessageContent<'a> {
+    Text(&'a str),
+    Parts(Vec<ContentPart<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ContentPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: ImageUrlPayload<'a> },
+}
+
+#[derive(Serialize)]
+struct ImageUrlPayload<'a> {
+    url: &'a str,
+}
+
+#[derive(Serialize)]
 struct ChatMessage<'a> {
     role: &'a str,
-    content: &'a str,
+    content: MessageContent<'a>,
+}
+
+fn looks_like_vision_unsupported(err_body: &str) -> bool {
+    let lower = err_body.to_ascii_lowercase();
+    [
+        "image_url",
+        "does not support image",
+        "not support image",
+        "unsupported image",
+        "multimodal",
+        "vision",
+        "content must be a string",
+        "expected a string",
+        "unknown variant `image_url`",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn has_text_fallback(beacon: &QueuedBeacon) -> bool {
+    if !beacon.raw_input.trim().is_empty() {
+        return true;
+    }
+    beacon.context_source == ContextSource::L1Selection.as_db_str()
+        && beacon
+            .context_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 #[derive(Serialize)]
@@ -131,7 +180,7 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new() -> Result<Self, LlmError> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(60))
             .build()?;
         Ok(Self { http })
     }
@@ -142,6 +191,7 @@ impl LlmClient {
         api_key: &str,
         model: &str,
         beacon: &QueuedBeacon,
+        image_data_url: Option<&str>,
     ) -> Result<(AnalysisOutput, i64), LlmError> {
         if api_key.trim().is_empty() && !is_local_endpoint(base_url) {
             return Err(LlmError::MissingApiKey);
@@ -154,7 +204,6 @@ impl LlmClient {
 
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let system_prompt = build_system_prompt();
-        let user_prompt = build_user_prompt(beacon);
         let options = ModelOptions::for_endpoint(base_url, model);
         let send = |body: &ChatRequest<'_>| {
             self.http
@@ -166,34 +215,82 @@ impl LlmClient {
 
         let mut last_parse_err = String::new();
         let mut use_json_mode = true;
-        for attempt in 0..3 {
-            let mut body = ChatRequest {
-                model,
-                temperature: (use_json_mode && !options.openai_reasoning)
-                    .then_some(if attempt == 0 { 0.3 } else { 0.1 }),
-                messages: vec![
-                    ChatMessage {
-                        role: "system",
-                        content: system_prompt,
-                    },
-                    ChatMessage {
-                        role: "user",
-                        content: &user_prompt,
-                    },
-                ],
-                response_format: use_json_mode.then_some(ResponseFormat {
-                    kind: "json_object",
-                }),
-                thinking: options.thinking,
-            };
+        let mut active_image = image_data_url.filter(|s| !s.trim().is_empty());
 
-            let mut resp = send(&body).await?;
-            if use_json_mode && matches!(resp.status().as_u16(), 400 | 422) {
-                // Some compatible providers accept the JSON prompt but reject optional request parameters.
-                use_json_mode = false;
-                body.response_format = None;
-                body.temperature = None;
-                resp = send(&body).await?;
+        for attempt in 0..3 {
+            let mut user_prompt = build_user_prompt(beacon, active_image.is_some());
+            let mut resp = send(&build_chat_request(
+                model,
+                attempt,
+                use_json_mode,
+                &options,
+                system_prompt,
+                &user_prompt,
+                active_image,
+            ))
+            .await?;
+
+            if matches!(resp.status().as_u16(), 400 | 422) {
+                let status_code = resp.status().as_u16();
+                let err_body = resp.text().await.unwrap_or_default();
+                let vision_rejected =
+                    active_image.is_some() && looks_like_vision_unsupported(&err_body);
+
+                if vision_rejected {
+                    if !has_text_fallback(beacon) {
+                        return Err(LlmError::VisionNotSupported);
+                    }
+                    active_image = None;
+                    user_prompt = build_user_prompt(beacon, false);
+                    resp = send(&build_chat_request(
+                        model,
+                        attempt,
+                        use_json_mode,
+                        &options,
+                        system_prompt,
+                        &user_prompt,
+                        None,
+                    ))
+                    .await?;
+                } else if use_json_mode {
+                    // Some compatible providers accept the JSON prompt but reject optional request parameters.
+                    use_json_mode = false;
+                    resp = send(&build_chat_request(
+                        model,
+                        attempt,
+                        false,
+                        &options,
+                        system_prompt,
+                        &user_prompt,
+                        active_image,
+                    ))
+                    .await?;
+                    // 若关闭 JSON 模式后仍 400/422 且带图，再检查一次是否为视觉不支持
+                    if matches!(resp.status().as_u16(), 400 | 422) && active_image.is_some() {
+                        let retry_body = resp.text().await.unwrap_or_default();
+                        if looks_like_vision_unsupported(&retry_body) {
+                            if !has_text_fallback(beacon) {
+                                return Err(LlmError::VisionNotSupported);
+                            }
+                            active_image = None;
+                            user_prompt = build_user_prompt(beacon, false);
+                            resp = send(&build_chat_request(
+                                model,
+                                attempt,
+                                false,
+                                &options,
+                                system_prompt,
+                                &user_prompt,
+                                None,
+                            ))
+                            .await?;
+                        } else {
+                            return Err(LlmError::ApiStatus(status_code));
+                        }
+                    }
+                } else {
+                    return Err(LlmError::ApiStatus(status_code));
+                }
             }
 
             if !resp.status().is_success() {
@@ -258,9 +355,51 @@ impl LlmClient {
     }
 }
 
+fn build_chat_request<'a>(
+    model: &'a str,
+    attempt: usize,
+    use_json_mode: bool,
+    options: &ModelOptions,
+    system_prompt: &'a str,
+    user_prompt: &'a str,
+    image_data_url: Option<&'a str>,
+) -> ChatRequest<'a> {
+    let user_content = match image_data_url {
+        Some(url) => MessageContent::Parts(vec![
+            ContentPart::Text { text: user_prompt },
+            ContentPart::ImageUrl {
+                image_url: ImageUrlPayload { url },
+            },
+        ]),
+        None => MessageContent::Text(user_prompt),
+    };
+    ChatRequest {
+        model,
+        temperature: (use_json_mode && !options.openai_reasoning).then_some(if attempt == 0 {
+            0.3
+        } else {
+            0.1
+        }),
+        messages: vec![
+            ChatMessage {
+                role: "system",
+                content: MessageContent::Text(system_prompt),
+            },
+            ChatMessage {
+                role: "user",
+                content: user_content,
+            },
+        ],
+        response_format: use_json_mode.then_some(ResponseFormat {
+            kind: "json_object",
+        }),
+        thinking: options.thinking,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ModelOptions;
+    use super::{build_chat_request, looks_like_vision_unsupported, ModelOptions};
 
     #[test]
     fn ping_parameters_match_provider() {
@@ -297,5 +436,48 @@ mod tests {
                 thinking.then_some("disabled")
             );
         }
+    }
+
+    #[test]
+    fn serializes_text_only_and_multimodal_requests_cleanly() {
+        let options = ModelOptions::for_endpoint("https://api.deepseek.com/v1", "deepseek-flash");
+
+        let text_req = serde_json::to_value(build_chat_request(
+            "deepseek-flash",
+            0,
+            true,
+            &options,
+            "sys",
+            "hello",
+            None,
+        ))
+        .expect("text json");
+        assert_eq!(text_req["messages"][0]["content"], "sys");
+        assert_eq!(text_req["messages"][1]["content"], "hello");
+
+        let vision_req = serde_json::to_value(build_chat_request(
+            "deepseek-flash",
+            0,
+            true,
+            &options,
+            "sys",
+            "look at chart",
+            Some("data:image/jpeg;base64,AAAA"),
+        ))
+        .expect("vision json");
+        assert_eq!(vision_req["messages"][0]["content"], "sys");
+        assert_eq!(vision_req["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(vision_req["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(
+            vision_req["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,AAAA"
+        );
+
+        assert!(looks_like_vision_unsupported(
+            r#"{"error":{"message":"unknown variant `image_url`, expected `text`"}}"#
+        ));
+        assert!(!looks_like_vision_unsupported(
+            r#"{"error":{"message":"response_format json_object is not supported"}}"#
+        ));
     }
 }

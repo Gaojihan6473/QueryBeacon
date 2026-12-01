@@ -45,6 +45,7 @@ interface ReviewTabViewProps {
   onEscapeCurrent: () => void;
   onRetryFailed: () => void;
   onOpenAnchor: (anchor: string) => void;
+  onClickTag: (tag: string) => void;
   onGoRecords: () => void;
   onGoSettings: () => void;
   onClose: () => void;
@@ -76,6 +77,7 @@ export function ReviewTabView({
   onEscapeCurrent,
   onRetryFailed,
   onOpenAnchor,
+  onClickTag,
   onGoRecords,
   onGoSettings,
   onClose,
@@ -99,9 +101,11 @@ export function ReviewTabView({
     );
   }
 
-  // 顶部状态引导条：无卡片或队列收起时展示完整队列状态；有左侧队列时仅提示缺密钥，其余收敛到队列底部
+  const activeQueuedCount = needsApiKey ? 0 : queuedCount;
+
+  // 顶部状态引导条：仅在无卡片或队列收起且存在后台整理/失败任务时出现；缺密钥不再用顶部横幅施压
   const showTopBanner =
-    needsApiKey || ((!currentCard || queueCollapsed) && (queuedCount > 0 || failedCount > 0));
+    (!currentCard || queueCollapsed) && (activeQueuedCount > 0 || failedCount > 0);
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -115,23 +119,14 @@ export function ReviewTabView({
           }}
         >
           <div className="flex flex-wrap items-center gap-3">
-            {needsApiKey && (
-              <span
-                className="inline-flex items-center gap-1.5 font-medium"
-                style={{ color: "var(--accent-challenge)" }}
-              >
-                <AlertTriangle size={13} />
-                <span>还未配置 AI 接口密钥，记录的问题将暂停自动整理</span>
-              </span>
-            )}
-            {!needsApiKey && queuedCount > 0 && (
+            {activeQueuedCount > 0 && (
               <span className="inline-flex items-center gap-1.5">
                 <Loader2
                   size={13}
                   className="animate-spin"
                   style={{ color: "var(--accent-beacon)" }}
                 />
-                <span>后台正在整理 {queuedCount} 条新问题，完成后会自动加入这里</span>
+                <span>后台正在整理 {activeQueuedCount} 条新问题，完成后会自动加入这里</span>
               </span>
             )}
             {failedCount > 0 && (
@@ -146,17 +141,6 @@ export function ReviewTabView({
           </div>
 
           <div className="flex items-center gap-2">
-            {needsApiKey && (
-              <button
-                type="button"
-                onClick={onGoSettings}
-                className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2.5 py-1 text-[12px] font-medium"
-                style={{ backgroundColor: "var(--accent-beacon)", color: "#fff" }}
-              >
-                <SettingsIcon size={12} />
-                <span>去配置 AI</span>
-              </button>
-            )}
             {failedCount > 0 && (
               <button
                 type="button"
@@ -214,6 +198,7 @@ export function ReviewTabView({
                       card.rawInput,
                       card.restoredQuestion,
                       card.contextText,
+                      Boolean(card.imagePath),
                     );
                     const sourceName = formatSourceName(card.sourceTitle, card.sourceApp);
                     return (
@@ -257,7 +242,7 @@ export function ReviewTabView({
               </div>
 
               {/* 队列底部轻量后台状态提示 */}
-              {(queuedCount > 0 || failedCount > 0) && (
+              {(activeQueuedCount > 0 || failedCount > 0) && (
                 <div
                   className="flex shrink-0 flex-col gap-1.5 px-3.5 py-2.5 text-[11.5px]"
                   style={{
@@ -265,14 +250,14 @@ export function ReviewTabView({
                     color: "var(--text-muted)",
                   }}
                 >
-                  {queuedCount > 0 && (
+                  {activeQueuedCount > 0 && (
                     <div className="flex items-center gap-1.5">
                       <Loader2
                         size={12}
                         className="shrink-0 animate-spin"
                         style={{ color: "var(--accent-beacon)" }}
                       />
-                      <span>另有 {queuedCount} 条整理中...</span>
+                      <span>另有 {activeQueuedCount} 条整理中...</span>
                     </div>
                   )}
                   {failedCount > 0 && (
@@ -314,6 +299,7 @@ export function ReviewTabView({
                   modules={currentCard.modules}
                   topicTags={currentCard.topicTags}
                   contextText={currentCard.contextText}
+                  imagePath={currentCard.imagePath}
                   sourceApp={currentCard.sourceApp}
                   sourceTitle={currentCard.sourceTitle}
                   sourceAnchor={currentCard.sourceAnchor}
@@ -322,8 +308,76 @@ export function ReviewTabView({
                   onToggleModules={onToggleExpanded}
                   showSpaceShortcut
                   onOpenAnchor={onOpenAnchor}
+                  onClickTag={onClickTag}
                   onSaveUserNote={onSaveUserNote}
-                  onReanalyzeWithHint={onReanalyzeWithHint}
+                  onReanalyzeWithHint={currentCard.hookSentence ? onReanalyzeWithHint : undefined}
+                  emptyNotice={
+                    needsApiKey ? (
+                      <button
+                        type="button"
+                        onClick={onGoSettings}
+                        className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90"
+                        style={{
+                          backgroundColor: "var(--bg-subtle)",
+                          color: "var(--text-secondary)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <span
+                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full opacity-55"
+                          style={{ backgroundColor: "var(--text-muted)" }}
+                        />
+                        <span>未配置 AI，暂以本地记录模式运行</span>
+                        <span
+                          className="font-medium"
+                          style={{ color: "var(--accent-beacon)" }}
+                        >
+                          去开启 AI 线索 →
+                        </span>
+                      </button>
+                    ) : !currentCard.rawInput.trim() &&
+                      !currentCard.contextText?.trim() &&
+                      Boolean(currentCard.imagePath) ? (
+                      <button
+                        type="button"
+                        onClick={onGoSettings}
+                        className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90"
+                        style={{
+                          backgroundColor: "var(--bg-subtle)",
+                          color: "var(--text-secondary)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <span
+                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: "var(--accent-beacon)" }}
+                        />
+                        <span>纯图记录需视觉模型分析（切换模型后自动补算）</span>
+                        <span
+                          className="font-medium"
+                          style={{ color: "var(--accent-beacon)" }}
+                        >
+                          检查模型设置 →
+                        </span>
+                      </button>
+                    ) : (
+                      <span
+                        className="inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]"
+                        style={{
+                          backgroundColor: "var(--bg-subtle)",
+                          color: "var(--text-secondary)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <Loader2
+                          size={12}
+                          className="shrink-0 animate-spin"
+                          style={{ color: "var(--accent-beacon)" }}
+                        />
+                        <span>正在为这条记录生成 AI 辅助线索…</span>
+                      </span>
+                    )
+                  }
                   metaPrefix={
                     <div className="flex shrink-0 items-center gap-2">
                       {queueCollapsed && (
@@ -403,10 +457,10 @@ export function ReviewTabView({
             className="mb-4 flex h-12 w-12 items-center justify-center rounded-full"
             style={{
               backgroundColor: "var(--bg-subtle)",
-              color: queuedCount > 0 ? "var(--accent-beacon)" : "var(--text-muted)",
+              color: activeQueuedCount > 0 ? "var(--accent-beacon)" : "var(--text-muted)",
             }}
           >
-            {queuedCount > 0 ? (
+            {activeQueuedCount > 0 ? (
               <Loader2 size={20} className="animate-spin" />
             ) : (
               <Sparkles size={20} />
@@ -419,8 +473,8 @@ export function ReviewTabView({
           >
             {totalInRun > 0
               ? `本次 ${totalInRun} 条思考已全部闭环`
-              : queuedCount > 0
-                ? `后台正在整理 ${queuedCount} 条新想法`
+              : activeQueuedCount > 0
+                ? `后台正在整理 ${activeQueuedCount} 条新想法`
                 : "此刻暂无待批阅内容"}
           </h2>
 
@@ -430,7 +484,7 @@ export function ReviewTabView({
           >
             {totalInRun > 0
               ? `本次存为笔记 ${sessionExported} 条，标为已阅 ${sessionArchived} 条。所有记录随时可在「全部记录」中回看。`
-              : queuedCount > 0
+              : activeQueuedCount > 0
                 ? "你可以先继续手头工作，AI 整理完线索后会自动出现在这里，也可以先去「全部记录」查看刚记下的原话。"
                 : "专注当下主线，随时双击右 Alt 或点击右侧停靠小块卸下闪过的疑问、直觉或灵感；历史轨迹都会保存在「全部记录」中。"}
           </p>

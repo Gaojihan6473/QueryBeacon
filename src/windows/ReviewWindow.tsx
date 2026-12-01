@@ -99,6 +99,11 @@ export function ReviewWindow() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
     initialRoute.settingsSection,
   );
+  const [pendingTagSearch, setPendingTagSearch] = useState<{
+    tag: string;
+    recordId?: number;
+  } | null>(null);
+  const consumePendingTagSearch = useCallback(() => setPendingTagSearch(null), []);
 
   const [cards, setCards] = useState<ReviewCardItem[]>([]);
   const [selectedReviewId, setSelectedReviewId] = useState<number | null>(null);
@@ -538,11 +543,15 @@ export function ReviewWindow() {
           handleSelectReviewCard(cards[nextIdx].id);
         }
       } else if (e.key === " ") {
-        e.preventDefault();
-        setExpanded((v) => !v);
+        if (currentCard.hookSentence) {
+          e.preventDefault();
+          setExpanded((v) => !v);
+        }
       } else if (e.key === "r" || e.key === "R") {
-        e.preventDefault();
-        void handleArchiveCurrent("context_drift");
+        if (currentCard.hookSentence) {
+          e.preventDefault();
+          void handleArchiveCurrent("context_drift");
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -810,6 +819,10 @@ export function ReviewWindow() {
             }}
             onRetryFailed={() => void handleRetryFailed()}
             onOpenAnchor={(anchor) => void handleOpenAnchor(anchor)}
+            onClickTag={(tag) => {
+              setPendingTagSearch({ tag, recordId: currentCard?.id });
+              setTab("records");
+            }}
             onGoRecords={() => setTab("records")}
             onGoSettings={() => {
               setSettingsSection("ai");
@@ -823,7 +836,12 @@ export function ReviewWindow() {
           <RecordsTabView
             records={records}
             loading={loadingRecords}
+            needsApiKey={needsApiKey}
             escapeTargetName={escapeTargetName}
+            onGoSettings={() => {
+              setSettingsSection("ai");
+              setTab("settings");
+            }}
             onExportRecord={async (id) => {
               try {
                 await pendingRecordSaves.current.get(id);
@@ -870,6 +888,8 @@ export function ReviewWindow() {
             onTriggerCapture={async () => {
               await ipc.triggerCaptureTest();
             }}
+            initialTagSearch={pendingTagSearch}
+            onConsumeInitialTagSearch={consumePendingTagSearch}
           />
         )}
 

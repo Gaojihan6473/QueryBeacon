@@ -1,10 +1,11 @@
-import { ArrowUp, ChevronDown, LayoutGrid, Lock, X } from "lucide-react";
+import { ArrowUp, Camera, ChevronDown, Crop, LayoutGrid, Lock, RotateCcw, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { ipc } from "../shared/ipc";
@@ -19,6 +20,12 @@ const EMPTY_CTX: CaptureSessionContext = {
   sourceTitle: "",
   sourceAnchor: null,
   openLatencyMs: 0,
+  hasStagedScreenshot: false,
+  hasAttachedImage: false,
+  attachedImageCropped: false,
+  attachedImageWidth: null,
+  attachedImageHeight: null,
+  attachedImageBytes: null,
 };
 
 type BubblePhase = "hidden" | "open" | "closing";
@@ -28,22 +35,65 @@ interface SavedDraft {
   savedAt: number;
 }
 
+interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 const DRAG_THRESHOLD_PX = 4;
 const DEFAULT_CARD_HEIGHT = 106;
+const IMAGE_PREVIEW_EXTRA_H = 82;
+const IMAGE_CROP_EXTRA_H = 248;
+const PREVIEW_COLLAPSE_MS = 230;
 const CLOSE_ANIM_MS = 165;
 const IDLE_AUTO_COLLAPSE_MS = 10_000;
 const DRAFT_EXPIRE_MS = 3 * 60 * 1000;
 
-function truncateTitle(title: string, maxLen = 20): string {
+function formatBytesKb(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function truncateTitle(title: string, maxLen = 18): string {
   const trimmed = title.trim();
   if (!trimmed) return "当前窗口";
   return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen)}…` : trimmed;
+}
+
+/** 极简「星芒 + 右上外抛箭头」组合图标：兼顾 AI 语义与单向抛射至外部 */
+function SparkEscapeIcon() {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M9.5 19c0-3.2-1.8-5-5-5 3.2 0 5-1.8 5-5 0 3.2 1.8 5 5 5-3.2 0-5 1.8-5 5Z" />
+      <path d="M15 4h5v5" />
+      <path d="M14.5 9.5 20 4" />
+    </svg>
+  );
 }
 
 export function CaptureWindow() {
   const [text, setText] = useState("");
   const [ctx, setCtx] = useState<CaptureSessionContext>(EMPTY_CTX);
   const [showSelection, setShowSelection] = useState(false);
+  const [showImagePreview, setShowImagePreview] = useState(false);
+  const [croppingImage, setCroppingImage] = useState(false);
+  const [cropRect, setCropRect] = useState<CropRect | null>(null);
+  const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
+  const [originalImageDataUrl, setOriginalImageDataUrl] = useState<string | null>(null);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [escapeHint, setEscapeHint] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>("system");
@@ -53,20 +103,34 @@ export function CaptureWindow() {
   const [edgeVisualState, setEdgeVisualState] = useState<EdgeVisualState>("idle");
   const [readyCount, setReadyCount] = useState(0);
   const selectionText = ctx.source === "L1Selection" ? ctx.contextText?.trim() : undefined;
+  const hasImage = Boolean(ctx.hasAttachedImage);
+  const hasStagedImage = Boolean(ctx.hasStagedScreenshot);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const cropImgRef = useRef<HTMLImageElement | null>(null);
+  const cropStartRef = useRef<{ x: number; y: number } | null>(null);
   const reservedSelectionHeightRef = useRef(0);
+  const showImagePreviewRef = useRef(false);
+  const croppingImageRef = useRef(false);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const textRef = useRef("");
+  const hasImageRef = useRef(false);
   const phaseRef = useRef<BubblePhase>("hidden");
   const draftRef = useRef<SavedDraft | null>(null);
   const openedAtRef = useRef<number>(performance.now());
   const suppressBlurRef = useRef(false);
   const closingTimerRef = useRef<number | null>(null);
+  const cropCollapseTimerRef = useRef<number | null>(null);
+  const cropWindowShrinkTimerRef = useRef<number | null>(null);
+  const cropSpaceHeldRef = useRef(false);
   const escapeDelayTimerRef = useRef<number | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
   const lastCardHeightRef = useRef(DEFAULT_CARD_HEIGHT);
+
+  hasImageRef.current = hasImage;
+  showImagePreviewRef.current = showImagePreview;
+  croppingImageRef.current = croppingImage;
 
   // 拖动指针追踪状态
   const dragPointerRef = useRef(false);
@@ -94,6 +158,14 @@ export function CaptureWindow() {
       window.clearTimeout(closingTimerRef.current);
       closingTimerRef.current = null;
     }
+    if (cropCollapseTimerRef.current !== null) {
+      window.clearTimeout(cropCollapseTimerRef.current);
+      cropCollapseTimerRef.current = null;
+    }
+    if (cropWindowShrinkTimerRef.current !== null) {
+      window.clearTimeout(cropWindowShrinkTimerRef.current);
+      cropWindowShrinkTimerRef.current = null;
+    }
     if (escapeDelayTimerRef.current !== null) {
       window.clearTimeout(escapeDelayTimerRef.current);
       escapeDelayTimerRef.current = null;
@@ -104,13 +176,52 @@ export function CaptureWindow() {
     }
   }, []);
 
+  const finishPendingCropCollapse = useCallback(() => {
+    if (cropCollapseTimerRef.current !== null) {
+      window.clearTimeout(cropCollapseTimerRef.current);
+      cropCollapseTimerRef.current = null;
+    }
+    if (croppingImageRef.current) {
+      setCroppingImage(false);
+      setCropRect(null);
+    }
+  }, []);
+
+  const collapseImagePreview = useCallback(() => {
+    setShowImagePreview(false);
+    if (!croppingImageRef.current) return;
+    if (cropCollapseTimerRef.current !== null) {
+      window.clearTimeout(cropCollapseTimerRef.current);
+    }
+    cropCollapseTimerRef.current = window.setTimeout(() => {
+      cropCollapseTimerRef.current = null;
+      if (!showImagePreviewRef.current) {
+        setCroppingImage(false);
+        setCropRect(null);
+      }
+    }, PREVIEW_COLLAPSE_MS);
+  }, []);
+
   const syncWindowHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     const nextInputH = Math.min(116, Math.max(28, el.scrollHeight));
     el.style.height = `${nextInputH}px`;
-    const nextCardH = Math.max(DEFAULT_CARD_HEIGHT, nextInputH + 78) + reservedSelectionHeightRef.current;
+    if (hasImageRef.current) {
+      reservedSelectionHeightRef.current = Math.max(
+        reservedSelectionHeightRef.current,
+        IMAGE_PREVIEW_EXTRA_H,
+      );
+    }
+    const extraImageH =
+      croppingImageRef.current || cropSpaceHeldRef.current
+        ? IMAGE_CROP_EXTRA_H
+        : showImagePreviewRef.current
+          ? IMAGE_PREVIEW_EXTRA_H
+          : 0;
+    const extraSpace = Math.max(reservedSelectionHeightRef.current, extraImageH);
+    const nextCardH = Math.max(DEFAULT_CARD_HEIGHT, nextInputH + 78) + extraSpace;
     if (Math.abs(nextCardH - lastCardHeightRef.current) > 2) {
       lastCardHeightRef.current = nextCardH;
       void ipc.resizeCaptureWindow(nextCardH);
@@ -118,8 +229,38 @@ export function CaptureWindow() {
   }, []);
 
   useLayoutEffect(() => {
-    if (phase === "open") syncWindowHeight();
-  }, [phase, syncWindowHeight]);
+    if (phase !== "open") {
+      if (cropWindowShrinkTimerRef.current !== null) {
+        window.clearTimeout(cropWindowShrinkTimerRef.current);
+        cropWindowShrinkTimerRef.current = null;
+      }
+      cropSpaceHeldRef.current = false;
+      return;
+    }
+    if (croppingImage) {
+      if (cropWindowShrinkTimerRef.current !== null) {
+        window.clearTimeout(cropWindowShrinkTimerRef.current);
+        cropWindowShrinkTimerRef.current = null;
+      }
+      cropSpaceHeldRef.current = true;
+      syncWindowHeight();
+      return;
+    }
+    if (cropSpaceHeldRef.current) {
+      if (cropWindowShrinkTimerRef.current !== null) {
+        window.clearTimeout(cropWindowShrinkTimerRef.current);
+      }
+      cropWindowShrinkTimerRef.current = window.setTimeout(() => {
+        cropWindowShrinkTimerRef.current = null;
+        if (!croppingImageRef.current) {
+          cropSpaceHeldRef.current = false;
+          if (phaseRef.current === "open") syncWindowHeight();
+        }
+      }, PREVIEW_COLLAPSE_MS);
+      return;
+    }
+    syncWindowHeight();
+  }, [phase, hasImage, showImagePreview, croppingImage, syncWindowHeight]);
 
   const collapseAndHide = useCallback(
     (flashEdge: boolean, restoreFocus = true, preserveDraft = false) => {
@@ -137,14 +278,21 @@ export function CaptureWindow() {
       } else {
         draftRef.current = null;
         updateText("");
+        setImageDataUrl(null);
+        setOriginalImageDataUrl(null);
       }
+      const keepImageDraft = preserveDraft && hasImageRef.current;
       suppressBlurRef.current = true;
       setDragging(false);
+      setShowImagePreview(false);
+      setCroppingImage(false);
+      setCropRect(null);
+      setImageError(null);
       updatePhase("closing");
       closingTimerRef.current = window.setTimeout(() => {
         closingTimerRef.current = null;
         updatePhase("hidden");
-        void ipc.finishCaptureHide(flashEdge, restoreFocus);
+        void ipc.finishCaptureHide(flashEdge, restoreFocus, keepImageDraft);
       }, CLOSE_ANIM_MS);
     },
     [updatePhase, updateText],
@@ -186,6 +334,7 @@ export function CaptureWindow() {
           draftRef.current = { text: textRef.current, savedAt: Date.now() };
         }
         clearPendingTimers();
+        cropSpaceHeldRef.current = false;
         openedAtRef.current = performance.now();
         suppressBlurRef.current = false;
         reservedSelectionHeightRef.current = selectionPreviewSpace;
@@ -208,7 +357,25 @@ export function CaptureWindow() {
         setDragging(false);
         setDockedToEdge(true);
         setShowSelection(false);
+        setShowImagePreview(false);
+        setCroppingImage(false);
+        setCropRect(null);
+        setImageError(null);
         setCtx(nextCtx);
+        if (nextCtx.hasAttachedImage) {
+          void ipc
+            .getCaptureImagePreview()
+            .then((preview) => {
+              if (!active) return;
+              setCtx(preview.context);
+              setImageDataUrl(preview.dataUrl);
+              setOriginalImageDataUrl(preview.originalDataUrl);
+            })
+            .catch(() => {});
+        } else {
+          setImageDataUrl(null);
+          setOriginalImageDataUrl(null);
+        }
         void ipc.getEdgeState().then((s) => {
           if (active) {
             setEdgeVisualState(s.visualState);
@@ -245,12 +412,20 @@ export function CaptureWindow() {
 
   useEffect(() => {
     const handleBlur = () => {
-      if (suppressBlurRef.current || submitting || dragging || phase !== "open") return;
+      if (
+        suppressBlurRef.current ||
+        submitting ||
+        dragging ||
+        croppingImage ||
+        phase !== "open"
+      ) {
+        return;
+      }
       // 点外部自然收起，同时暂存未发草稿（3 分钟内再呼出自动恢复，绝不丢字）
       collapseAndHide(false, false, true);
     };
     const handleFocus = () => {
-      if (phase !== "open" || dragging) return;
+      if (phase !== "open" || dragging || croppingImage) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (!activeEl || (!activeEl.closest("button, a") && activeEl !== textareaRef.current)) {
         textareaRef.current?.focus();
@@ -262,11 +437,11 @@ export function CaptureWindow() {
       window.removeEventListener("blur", handleBlur);
       window.removeEventListener("focus", handleFocus);
     };
-  }, [collapseAndHide, dragging, phase, submitting]);
+  }, [collapseAndHide, croppingImage, dragging, phase, submitting]);
 
   // 展开态空闲守护：连续 10 秒无任何键鼠/输入动作时自动平滑收起（暂存草稿防丢字）
   useEffect(() => {
-    if (phase !== "open" || dragging || submitting || escapeHint !== null) {
+    if (phase !== "open" || dragging || croppingImage || submitting || escapeHint !== null) {
       if (idleTimerRef.current !== null) {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
@@ -337,10 +512,216 @@ export function CaptureWindow() {
     }
   };
 
+  const handleAttachScreenshot = async () => {
+    if (submitting || imageBusy || phaseRef.current !== "open") return;
+    setImageBusy(true);
+    setImageError(null);
+    suppressBlurRef.current = true;
+    try {
+      const preview = await ipc.attachCaptureScreenshot();
+      setCtx(preview.context);
+      setImageDataUrl(preview.dataUrl);
+      setOriginalImageDataUrl(preview.originalDataUrl);
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImageBusy(false);
+      suppressBlurRef.current = false;
+      textareaRef.current?.focus();
+    }
+  };
+
+  const handleRemoveScreenshot = async () => {
+    if (submitting || imageBusy || phaseRef.current !== "open") return;
+    setImageBusy(true);
+    setImageError(null);
+    suppressBlurRef.current = true;
+    try {
+      const nextCtx = await ipc.removeCaptureScreenshot();
+      setCtx(nextCtx);
+      setImageDataUrl(null);
+      setOriginalImageDataUrl(null);
+      setShowImagePreview(false);
+      setCroppingImage(false);
+      setCropRect(null);
+    } finally {
+      setImageBusy(false);
+      suppressBlurRef.current = false;
+      textareaRef.current?.focus();
+    }
+  };
+
+  const handleToggleImagePreview = async () => {
+    if (!hasImage || imageBusy) return;
+    if (showImagePreview) {
+      collapseImagePreview();
+      return;
+    }
+    finishPendingCropCollapse();
+    setShowSelection(false);
+    setShowImagePreview(true);
+    if (!imageDataUrl) {
+      setImageBusy(true);
+      try {
+        const preview = await ipc.getCaptureImagePreview();
+        setCtx(preview.context);
+        setImageDataUrl(preview.dataUrl);
+        setOriginalImageDataUrl(preview.originalDataUrl);
+      } finally {
+        setImageBusy(false);
+      }
+    }
+  };
+
+  const handlePaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || !item.type.startsWith("image/")) continue;
+      const file = item.getAsFile();
+      if (!file) continue;
+      e.preventDefault();
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === "string" ? reader.result : "";
+        if (!result) return;
+        setImageBusy(true);
+        setImageError(null);
+        void ipc
+          .attachClipboardImage(result)
+          .then((preview) => {
+            setCtx(preview.context);
+            setImageDataUrl(preview.dataUrl);
+            setOriginalImageDataUrl(preview.originalDataUrl);
+            setCroppingImage(false);
+            setCropRect(null);
+          })
+          .catch((err) => {
+            setImageError(err instanceof Error ? err.message : String(err));
+          })
+          .finally(() => {
+            setImageBusy(false);
+            textareaRef.current?.focus();
+          });
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+  };
+
+  const handleStartCrop = async () => {
+    if (!hasImage || imageBusy) return;
+    setImageError(null);
+    setShowSelection(false);
+    setShowImagePreview(true);
+    if (!originalImageDataUrl) {
+      setImageBusy(true);
+      try {
+        const preview = await ipc.getCaptureImagePreview();
+        setCtx(preview.context);
+        setImageDataUrl(preview.dataUrl);
+        setOriginalImageDataUrl(preview.originalDataUrl);
+      } finally {
+        setImageBusy(false);
+      }
+    }
+    setCropRect(null);
+    setCroppingImage(true);
+  };
+
+  const handleRestoreOriginalImage = async () => {
+    if (imageBusy) return;
+    setImageBusy(true);
+    setImageError(null);
+    try {
+      const preview = await ipc.restoreCaptureScreenshot();
+      setCtx(preview.context);
+      setImageDataUrl(preview.dataUrl);
+      setOriginalImageDataUrl(preview.originalDataUrl);
+      setCroppingImage(false);
+      setCropRect(null);
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImageBusy(false);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const handleConfirmCrop = async () => {
+    if (!cropRect || imageBusy) return;
+    if (cropRect.w < 0.04 || cropRect.h < 0.04) {
+      setImageError("选区太小，请重新拖拽框选");
+      return;
+    }
+    setImageBusy(true);
+    setImageError(null);
+    try {
+      const preview = await ipc.cropCaptureScreenshot(
+        cropRect.x,
+        cropRect.y,
+        cropRect.w,
+        cropRect.h,
+      );
+      setCtx(preview.context);
+      setImageDataUrl(preview.dataUrl);
+      setOriginalImageDataUrl(preview.originalDataUrl);
+      setCroppingImage(false);
+      setCropRect(null);
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImageBusy(false);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const getNormalizedCropPoint = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const img = cropImgRef.current;
+    if (!img) return null;
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return null;
+    return {
+      x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height)),
+    };
+  };
+
+  const handleCropPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !croppingImage) return;
+    const pt = getNormalizedCropPoint(e);
+    if (!pt) return;
+    e.preventDefault();
+    e.stopPropagation();
+    cropStartRef.current = pt;
+    setImageError(null);
+    setCropRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleCropPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const start = cropStartRef.current;
+    if (!start) return;
+    const pt = getNormalizedCropPoint(e);
+    if (!pt) return;
+    const x = Math.min(start.x, pt.x);
+    const y = Math.min(start.y, pt.y);
+    setCropRect({ x, y, w: Math.abs(pt.x - start.x), h: Math.abs(pt.y - start.y) });
+  };
+
+  const handleCropPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!cropStartRef.current) return;
+    cropStartRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
   const handleSubmit = useCallback(async () => {
     if (submitting || phaseRef.current !== "open") return;
     const trimmed = textRef.current.trim();
-    if (!trimmed && !selectionText) return;
+    if (!trimmed && !selectionText && !hasImageRef.current) return;
     setSubmitting(true);
     suppressBlurRef.current = true;
     const durationMs = Math.max(1, Math.round(performance.now() - openedAtRef.current));
@@ -359,18 +740,23 @@ export function CaptureWindow() {
   const handleEscapeHatch = useCallback(async () => {
     if (submitting || phaseRef.current !== "open") return;
     const trimmed = textRef.current.trim();
-    if (!trimmed && !selectionText) return;
+    if (!trimmed && !selectionText && !hasImageRef.current) return;
     setSubmitting(true);
     suppressBlurRef.current = true;
+    const hadImage = hasImageRef.current;
     const durationMs = Math.max(1, Math.round(performance.now() - openedAtRef.current));
     try {
       const res = await ipc.escapeToAi(trimmed, durationMs);
       draftRef.current = null;
       updateText("");
-      if (res.usedUrlParam) {
+      if (res.usedUrlParam && !hadImage) {
         collapseAndHide(false, false, false);
       } else {
-        setEscapeHint("已复制提问，按 Ctrl+V 粘贴");
+        setEscapeHint(
+          hadImage
+            ? "已带文字转去外部 AI（截图已存至全部记录）"
+            : "已复制提问，按 Ctrl+V 粘贴",
+        );
         escapeDelayTimerRef.current = window.setTimeout(() => {
           escapeDelayTimerRef.current = null;
           collapseAndHide(false, false, false);
@@ -398,11 +784,18 @@ export function CaptureWindow() {
 
       if (e.key === "Escape") {
         e.preventDefault();
+        if (croppingImageRef.current) {
+          setCroppingImage(false);
+          setCropRect(null);
+          setImageError(null);
+          textareaRef.current?.focus();
+          return;
+        }
         collapseAndHide(false, true, false);
         return;
       }
 
-      if (dragging || submitting) return;
+      if (dragging || submitting || croppingImageRef.current) return;
 
       if (e.key === "Enter") {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -430,9 +823,13 @@ export function CaptureWindow() {
 
   // 气泡浮窗自由拖动：卡片内任意非输入/非按钮区按住即可流畅拖动，靠近右缘自动磁吸同步停靠高度
   const handleCardPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || phase !== "open") return;
+    if (e.button !== 0 || phase !== "open" || croppingImage) return;
     const target = e.target as HTMLElement;
-    if (target.closest("textarea, button, input, a, #capture-selection-preview")) {
+    if (
+      target.closest(
+        'textarea, button, input, a, #capture-selection-preview, #capture-image-preview, [data-no-drag="true"]',
+      )
+    ) {
       return;
     }
     e.preventDefault();
@@ -500,22 +897,32 @@ export function CaptureWindow() {
     }
   };
 
-  const renderCapsule = () => {
+  const renderSelectionOrSourceCapsule = () => {
     if (selectionText) {
       return (
         <span
-          className="inline-flex h-[26px] max-w-[260px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
+          className="inline-flex h-[26px] max-w-[204px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors duration-150"
           style={{
-            backgroundColor: "var(--chip-bg)",
-            border: "1px solid var(--chip-border)",
-            color: "var(--text-secondary)",
+            backgroundColor: showSelection ? "var(--status-ready-bg)" : "var(--chip-bg)",
+            border: showSelection
+              ? "1px solid var(--status-ready-border)"
+              : "1px solid var(--chip-border)",
+            color: showSelection ? "var(--status-ready-fg)" : "var(--text-secondary)",
           }}
         >
           <button
             type="button"
             aria-expanded={showSelection}
             aria-controls="capture-selection-preview"
-            onClick={() => setShowSelection((current) => !current)}
+            onClick={() => {
+              setShowSelection((current) => {
+                const next = !current;
+                if (next) {
+                  collapseImagePreview();
+                }
+                return next;
+              });
+            }}
             className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent p-0 text-inherit"
           >
             <span className="truncate">已附带选区 · {ctx.selectionCharLen}字</span>
@@ -533,7 +940,7 @@ export function CaptureWindow() {
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => void handleStripContext()}
             className="qb-transition inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 opacity-65 hover:opacity-100"
-            style={{ color: "var(--text-muted)" }}
+            style={{ color: showSelection ? "inherit" : "var(--text-muted)" }}
           >
             <X size={12} />
           </button>
@@ -541,6 +948,7 @@ export function CaptureWindow() {
       );
     }
     if (ctx.source === "Stripped") {
+      if (hasImage) return null;
       return (
         <span
           className="inline-flex h-[26px] items-center rounded-full px-2.5 text-[12px]"
@@ -567,11 +975,12 @@ export function CaptureWindow() {
         </span>
       );
     }
+    if (hasImage) return null;
     const hasWindowMeta = Boolean(ctx.sourceApp.trim() || ctx.sourceTitle.trim());
     if (!hasWindowMeta && !ctx.sourceAnchor) return null;
     return (
       <span
-        className="inline-flex h-[26px] max-w-[260px] items-center gap-1.5 rounded-full px-2 text-[12px]"
+        className="inline-flex h-[26px] max-w-[200px] items-center gap-1.5 rounded-full px-2 text-[12px]"
         style={{
           backgroundColor: "var(--chip-bg)",
           border: "1px solid var(--chip-border)",
@@ -583,7 +992,7 @@ export function CaptureWindow() {
           style={{ backgroundColor: "var(--text-muted)" }}
         />
         <span className="truncate">
-          本地来源 · {truncateTitle(ctx.sourceTitle || ctx.sourceApp || ctx.sourceAnchor || "", 18)}
+          本地来源 · {truncateTitle(ctx.sourceTitle || ctx.sourceApp || ctx.sourceAnchor || "", 16)}
         </span>
         <button
           type="button"
@@ -601,10 +1010,125 @@ export function CaptureWindow() {
     );
   };
 
+  const renderImageCapsule = () => {
+    if (hasImage) {
+      const compact = Boolean(selectionText);
+      const label = compact
+        ? ctx.attachedImageCropped
+          ? "局部"
+          : "画面"
+        : ctx.attachedImageCropped
+          ? "已附带局部"
+          : "已附带画面";
+      return (
+        <span
+          className="inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full pr-2 pl-1.5 text-[12px] font-medium transition-colors duration-150"
+          style={{
+            backgroundColor: showImagePreview ? "var(--status-ready-bg)" : "var(--chip-bg)",
+            border: showImagePreview
+              ? "1px solid var(--status-ready-border)"
+              : "1px solid var(--chip-border)",
+            color: showImagePreview ? "var(--status-ready-fg)" : "var(--text-secondary)",
+          }}
+        >
+          <button
+            type="button"
+            aria-expanded={showImagePreview}
+            aria-controls="capture-image-preview"
+            disabled={imageBusy}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleToggleImagePreview()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-transparent p-0 text-inherit"
+          >
+            {imageDataUrl ? (
+              <img
+                src={imageDataUrl}
+                alt=""
+                className="h-[15px] w-[22px] shrink-0 rounded-[3px] object-cover"
+                style={{
+                  border: showImagePreview
+                    ? "1px solid var(--status-ready-border)"
+                    : "1px solid var(--chip-border)",
+                }}
+              />
+            ) : (
+              <Camera size={12} className="shrink-0" />
+            )}
+            <span>{label}</span>
+            <ChevronDown
+              size={12}
+              aria-hidden="true"
+              className={`qb-capture-selection-chevron shrink-0 ${showImagePreview ? "rotate-180" : ""}`}
+            />
+          </button>
+          <button
+            type="button"
+            title="移除附带画面"
+            aria-label="移除附带画面"
+            disabled={submitting || imageBusy}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleRemoveScreenshot()}
+            className="qb-transition inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 opacity-65 hover:opacity-100"
+            style={{ color: showImagePreview ? "inherit" : "var(--text-muted)" }}
+          >
+            <X size={12} />
+          </button>
+        </span>
+      );
+    }
+
+    if (!hasStagedImage || ctx.source === "PrivacyBlocked") {
+      return null;
+    }
+
+    if (selectionText) {
+      return (
+        <button
+          type="button"
+          title="叠加附带当前窗口画面（或直接 Ctrl+V 贴图）"
+          aria-label="附带当前画面"
+          disabled={submitting || imageBusy}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => void handleAttachScreenshot()}
+          className="qb-transition inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full p-0 hover:opacity-90 disabled:opacity-45"
+          style={{
+            backgroundColor: "var(--chip-bg)",
+            border: "1px solid var(--chip-border)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <Camera size={13} />
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        title="一键附带刚捕获的当前窗口画面（也可直接 Ctrl+V 贴图）"
+        aria-label="附带当前画面"
+        disabled={submitting || imageBusy}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => void handleAttachScreenshot()}
+        className="qb-transition inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12px] font-medium hover:opacity-90 disabled:opacity-45"
+        style={{
+          backgroundColor: "var(--chip-bg)",
+          border: "1px solid var(--chip-border)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <Camera size={12} />
+        <span>附带画面</span>
+      </button>
+    );
+  };
+
   const hasInput = text.trim().length > 0;
   const hasSelection = Boolean(selectionText);
-  const canSubmit = hasInput || hasSelection;
-  const canEscape = hasInput || hasSelection;
+  const canSubmit = hasInput || hasSelection || hasImage;
+  const canEscape = hasInput || hasSelection || hasImage;
+  const hasCropSource = Boolean(originalImageDataUrl || imageDataUrl);
+  const isCropExpanded = croppingImage && hasCropSource;
   // 严格遵守亮光闸门：仅在开灯时段且有待批阅时才展示微点与计数，专注锁定期保持绝对静默
   const showRevealedDot = edgeVisualState === "revealed" && readyCount > 0;
 
@@ -620,9 +1144,9 @@ export function CaptureWindow() {
 
   return (
     <div
-      className="flex h-full w-full items-center justify-end pt-[24px] pr-[24px] pb-[32px] pl-[32px]"
+      className="flex h-full w-full items-start justify-end pt-[24px] pr-[24px] pb-[32px] pl-[32px]"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && phase === "open" && !dragging) {
+        if (e.target === e.currentTarget && phase === "open" && !dragging && !croppingImage) {
           collapseAndHide(false, true, true);
         }
       }}
@@ -699,6 +1223,7 @@ export function CaptureWindow() {
             ref={textareaRef}
             rows={1}
             value={text}
+            onPaste={handlePaste}
             onChange={(e) => {
               updateText(e.target.value);
               syncWindowHeight();
@@ -706,7 +1231,9 @@ export function CaptureWindow() {
             placeholder={
               hasSelection
                 ? "记下此刻的想法，或直接回车留存选区..."
-                : "记下此刻闪过的疑问、直觉或灵感..."
+                : hasImage
+                  ? "记下此刻的想法，或直接回车留存画面..."
+                  : "记下此刻闪过的疑问、直觉或灵感..."
             }
             className="w-full resize-none border-0 bg-transparent p-0 pr-7 text-[15px] leading-[1.55] outline-none select-text placeholder:opacity-55"
             style={{
@@ -739,8 +1266,204 @@ export function CaptureWindow() {
             </div>
           )}
 
+          {hasImage && (
+            <div
+              className="qb-capture-selection"
+              data-expanded={showImagePreview}
+              onTransitionEnd={(e) => {
+                if (e.target === e.currentTarget && !showImagePreviewRef.current) {
+                  finishPendingCropCollapse();
+                }
+              }}
+            >
+              <div className="min-h-0 overflow-hidden">
+                <div
+                  id="capture-image-preview"
+                  role="region"
+                  aria-label="附带画面预览"
+                  aria-hidden={!showImagePreview}
+                  data-no-drag="true"
+                  className="qb-capture-selection-preview mt-2 rounded-lg border p-2"
+                  style={{
+                    backgroundColor: "var(--chip-bg)",
+                    borderColor: "var(--chip-border)",
+                  }}
+                >
+                  <div className="qb-capture-selection" data-expanded={!isCropExpanded}>
+                    <div className="min-h-0 overflow-hidden">
+                      <div
+                        aria-hidden={isCropExpanded}
+                        className="qb-capture-selection-preview flex items-center justify-between gap-2.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          {imageDataUrl && (
+                            <img
+                              src={imageDataUrl}
+                              alt="已附带画面预览"
+                              className="h-[52px] w-[92px] shrink-0 rounded-[6px] object-cover"
+                              style={{ border: "1px solid var(--border-hairline)" }}
+                            />
+                          )}
+                          <div className="min-w-0 text-[11.5px] leading-snug">
+                            <div
+                              className="truncate font-medium"
+                              style={{ color: "var(--text-primary)" }}
+                            >
+                              {ctx.attachedImageCropped ? "局部裁剪画面" : "当前附带画面"}
+                            </div>
+                            <div className="mt-0.5" style={{ color: "var(--text-muted)" }}>
+                              {ctx.attachedImageWidth && ctx.attachedImageHeight
+                                ? `${ctx.attachedImageWidth}×${ctx.attachedImageHeight}`
+                                : "已压缩"}
+                              {ctx.attachedImageBytes
+                                ? ` · ${formatBytesKb(ctx.attachedImageBytes)}`
+                                : ""}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {ctx.attachedImageCropped && (
+                            <button
+                              type="button"
+                              tabIndex={showImagePreview && !isCropExpanded ? 0 : -1}
+                              disabled={imageBusy}
+                              title="恢复整图"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => void handleRestoreOriginalImage()}
+                              className="qb-transition inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11.5px] hover:opacity-90"
+                              style={{
+                                backgroundColor: "var(--bg-elevated)",
+                                border: "1px solid var(--chip-border)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              <RotateCcw size={11} />
+                              <span>还原</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            tabIndex={showImagePreview && !isCropExpanded ? 0 : -1}
+                            disabled={imageBusy}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => void handleStartCrop()}
+                            className="qb-transition inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium hover:opacity-90"
+                            style={{
+                              backgroundColor: "var(--bg-elevated)",
+                              border: "1px solid var(--chip-border)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            <Crop size={11} />
+                            <span>裁剪局部</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {hasCropSource && (
+                    <div className="qb-capture-selection" data-expanded={isCropExpanded}>
+                      <div className="min-h-0 overflow-hidden">
+                        <div
+                          aria-hidden={!isCropExpanded}
+                          className="qb-capture-selection-preview flex flex-col gap-2"
+                        >
+                          <div className="flex items-center justify-between text-[11.5px]">
+                            <span style={{ color: "var(--text-secondary)" }}>
+                              在画面上拖拽框选局部区域
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                tabIndex={showImagePreview && isCropExpanded ? 0 : -1}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => {
+                                  setCroppingImage(false);
+                                  setCropRect(null);
+                                  setImageError(null);
+                                }}
+                                className="qb-transition cursor-pointer rounded px-2 py-0.5 text-[11px] border-0 bg-transparent hover:opacity-80"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                tabIndex={showImagePreview && isCropExpanded ? 0 : -1}
+                                disabled={
+                                  !cropRect || cropRect.w < 0.04 || cropRect.h < 0.04 || imageBusy
+                                }
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => void handleConfirmCrop()}
+                                className="qb-transition cursor-pointer rounded px-2.5 py-0.5 text-[11px] font-medium border-0 disabled:cursor-default disabled:opacity-45"
+                                style={{
+                                  backgroundColor: "var(--accent-beacon)",
+                                  color: "#fff",
+                                }}
+                              >
+                                确认裁剪
+                              </button>
+                            </div>
+                          </div>
+                          <div
+                            className="relative flex items-center justify-center overflow-hidden rounded-md border"
+                            style={{
+                              backgroundColor: "var(--bg-canvas)",
+                              borderColor: "var(--border-hairline)",
+                              height: "180px",
+                            }}
+                          >
+                            <div
+                              onPointerDown={handleCropPointerDown}
+                              onPointerMove={handleCropPointerMove}
+                              onPointerUp={handleCropPointerUp}
+                              onPointerCancel={handleCropPointerUp}
+                              className="relative inline-flex max-h-[176px] max-w-full cursor-crosshair items-center justify-center"
+                            >
+                              <img
+                                ref={cropImgRef}
+                                src={originalImageDataUrl ?? imageDataUrl ?? ""}
+                                alt="待裁剪画面"
+                                draggable={false}
+                                className="block max-h-[176px] max-w-full object-contain select-none"
+                              />
+                              {cropRect && cropRect.w > 0.005 && cropRect.h > 0.005 && (
+                                <div
+                                  className="pointer-events-none absolute"
+                                  style={{
+                                    left: `${cropRect.x * 100}%`,
+                                    top: `${cropRect.y * 100}%`,
+                                    width: `${cropRect.w * 100}%`,
+                                    height: `${cropRect.h * 100}%`,
+                                    border: "1.5px dashed var(--accent-beacon)",
+                                    backgroundColor: "rgba(217, 119, 6, 0.14)",
+                                    boxShadow: "0 0 0 9999px rgba(18, 17, 15, 0.42)",
+                                  }}
+                                />
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {imageError && (
+            <div className="mt-1.5 text-[11.5px]" style={{ color: "var(--accent-challenge)" }}>
+              {imageError}
+            </div>
+          )}
+
           <div className="mt-2.5 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center">{renderCapsule()}</div>
+            <div className="flex min-w-0 items-center gap-1.5">
+              {renderSelectionOrSourceCapsule()}
+              {renderImageCapsule()}
+            </div>
 
             {escapeHint ? (
               <span
@@ -754,26 +1477,26 @@ export function CaptureWindow() {
                 <button
                   type="button"
                   disabled={!canEscape || submitting}
-                  title="Shift+Enter：将原话和已附带的选区交给外部 AI"
+                  title="Shift+Enter：直接问 AI（单向抛射至外部 AI）"
+                  aria-label="直接问 AI"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => void handleEscapeHatch()}
-                  className="qb-transition inline-flex h-[30px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12px] font-medium disabled:cursor-default disabled:opacity-40"
+                  className="qb-transition inline-flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-full p-0 hover:opacity-90 disabled:cursor-default disabled:opacity-40"
                   style={{
                     backgroundColor: "var(--escape-bg)",
                     border: "1px solid var(--chip-border)",
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <span>直接问 AI</span>
-                  <span className="qb-mono text-[11px] opacity-65">⇧↵</span>
+                  <SparkEscapeIcon />
                 </button>
 
                 <button
                   type="button"
                   disabled={!canSubmit || submitting}
                   title={
-                    !hasInput && hasSelection
-                      ? "Enter：直接留存已捕获选区，稍后由后台提炼切入点"
+                    !hasInput && (hasSelection || hasImage)
+                      ? "Enter：直接留存已捕获现场，稍后由后台提炼切入点"
                       : "Enter：先存进队列，后台整理好后再集中批阅"
                   }
                   aria-label="存入队列"

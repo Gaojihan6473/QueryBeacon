@@ -5,6 +5,7 @@ import type {
   AppSettings,
   BeaconRecordItem,
   CaptureDragState,
+  CaptureImagePreview,
   CaptureOpenedPayload,
   CaptureSessionContext,
   DiscardReason,
@@ -24,6 +25,32 @@ export const ipc = {
   stripCaptureContext: (): Promise<CaptureSessionContext> =>
     invoke<CaptureSessionContext>("strip_capture_context"),
 
+  attachCaptureScreenshot: (): Promise<CaptureImagePreview> =>
+    invoke<CaptureImagePreview>("attach_capture_screenshot"),
+
+  attachClipboardImage: (imageDataUrl: string): Promise<CaptureImagePreview> =>
+    invoke<CaptureImagePreview>("attach_clipboard_image", { imageDataUrl }),
+
+  cropCaptureScreenshot: (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): Promise<CaptureImagePreview> =>
+    invoke<CaptureImagePreview>("crop_capture_screenshot", { x, y, width, height }),
+
+  restoreCaptureScreenshot: (): Promise<CaptureImagePreview> =>
+    invoke<CaptureImagePreview>("restore_capture_screenshot"),
+
+  removeCaptureScreenshot: (): Promise<CaptureSessionContext> =>
+    invoke<CaptureSessionContext>("remove_capture_screenshot"),
+
+  getCaptureImagePreview: (): Promise<CaptureImagePreview> =>
+    invoke<CaptureImagePreview>("get_capture_image_preview"),
+
+  getBeaconImageDataUrl: (beaconId: number): Promise<string | null> =>
+    invoke<string | null>("get_beacon_image_data_url", { beaconId }),
+
   submitBeacon: (rawInput: string, captureDurationMs: number): Promise<void> =>
     invoke<void>("submit_beacon", { rawInput, captureDurationMs }),
 
@@ -32,8 +59,12 @@ export const ipc = {
 
   cancelCapture: (): Promise<void> => invoke<void>("cancel_capture"),
 
-  finishCaptureHide: (flashEdge: boolean, restoreFocus = true): Promise<void> =>
-    invoke<void>("finish_capture_hide", { flashEdge, restoreFocus }),
+  finishCaptureHide: (
+    flashEdge: boolean,
+    restoreFocus = true,
+    keepImageDraft = false,
+  ): Promise<void> =>
+    invoke<void>("finish_capture_hide", { flashEdge, restoreFocus, keepImageDraft }),
 
   openCaptureFromEdge: (): Promise<void> => invoke<void>("open_capture_from_edge"),
 

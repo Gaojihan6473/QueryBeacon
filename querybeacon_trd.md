@@ -99,15 +99,18 @@ Windows 上浏览器、PDF 阅读器、IDE、笔记软件接口完全碎片化�
    * **隐私黑名单拦截：** 若命中预设或用户自定义黑名单（如 `1Password.exe`、`Bitwarden.exe`、`KeePass.exe` 或标题含“隐私/无痕”），立即中止文本与截图自动提取，透明现场胶囊提示 `🔒 隐私进程已跳过抓取`。
    * **URL 尽力探针：** 若前台为 Chrome/Edge/Firefox，尝试通过 UI Automation 查找地址栏控件读取当前 URL 用于构造回跳锚点；失败则降级为仅记录进程名与窗口标题。
 2. **L1 选区优先提取（精确通道，目标 < 40ms）：**
-   * 两个入口在唤起时固定来源窗口，在独立的 COM MTA 工作线程上采集。UI Automation 从焦点控件向上最多查看 12 层，经窗口根节点确认归属后，用 `IUIAutomationTextPattern::GetSelection` 直接读取非空选区。焦点落在浏览器外层面板时，尝试读取同一窗口内的可见网页文档。也可从鼠标位置查找同一窗口内覆盖光标的选区，以处理 Alt 激活菜单后的正文失焦。合并可用的文本范围并限制在 1500 字符内。捕获窗在采集完成后由主线程显示。
-   * 未取得选区时，仅在来源仍处于前台、且剪贴板各格式均可完整备份时模拟 `Ctrl+C`。预先在内存复制受支持的文本、富文本和剪贴板标记格式（合计上限 4 MiB）。输入注入后最多轮询 100 ms 等待来源进程拥有的新剪贴板内容，允许短暂占用后重试。使用有效的捕获窗口句柄，在同一次剪贴板锁内读取 Unicode 文本并恢复原有格式。如果剪贴板属于其他进程或检测到新的实体 `C` 按键，不写回快照。位图、未知格式及备份失败时跳过自动复制。
+   * 两个入口在唤起时固定来源窗口，在独立的 COM MTA 工作线程上采集。UI Automation 从焦点控件向上最多查看 12 层，经窗口根节点确认归属后，用 `IUIAutomationTextPattern::GetSelection` 直接读取非空选区。焦点未取到文本时，尝试从鼠标位置读取同一窗口内覆盖光标的选区。两条路径均无结果且来源仍在前台时，在同一窗口内检查至多 8 个可见文档控件，适用于浏览器与 Antigravity 等内嵌内容的桌面应用。在本次读取预算内完成检查且所有非空结果一致时才采用该选区。合并可用的文本范围并限制在 1500 字符内。捕获窗在采集完成后由主线程显示。
+   * 未取得选区时，仅在来源仍处于前台、且剪贴板各格式均可完整备份时模拟 `Ctrl+C`。预先在内存复制受支持的文本、富文本及标记格式，包括 Chromium 网页的自定义 MIME 数据、来源 token 和来源 URL（备份合计上限 4 MiB）。若发现 OLE 管理格式，在独立 STA 上通过 OLE 获取数据对象，最多等候 65 ms。仅备份可独立复制为全局内存块的已知内容格式，允许系统补全标准文本别名。重取剪贴板锁后核对序列号和所有者，再准备所有恢复数据。恢复时写回独立的数据格式，由 Windows 提供默认 OLE 访问。输入注入后最多轮询 100 ms 等待来源进程拥有的新剪贴板内容，允许短暂占用后重试。使用有效的捕获窗口句柄，在同一次剪贴板锁内读取 Unicode 文本并恢复原有格式。如果剪贴板属于其他进程或检测到新的实体 `C` 按键，不写回快照。位图、文件剪切、依赖原应用的对象、未知格式及备份失败时跳过自动复制。
 3. **L2 无选区通用兜底（`v0.2`，本地离线 WinRT OCR，目标 < 120ms）：**
    * 当用户未划选文本（如直接甩边或零字/单符号快打）时，**不盲猜剪贴板陈旧历史**。
    * 调用 DXGI Desktop Duplication 或 GDI `BitBlt` 对**当前激活窗口客户区（优先裁剪鼠标坐标周围 1200×800 区域，兼顾速度与上下文相关性）**做一次纯内存截图。
    * 调用 Windows 10/11 内置的 **`Windows.Media.Ocr.OcrEngine`（WinRT 原生离线引擎，零 API 费用、零图片上传隐私泄露）** 提取文本行，并按鼠标位置所在行居中截断 ±800 字符作为上下文。
    * **强制内存销毁：** 临时位图在 OCR 提取完成后立即释放，**绝不落盘、绝不传给云端模型**。
-4. **L3 按需局部框选（`v0.2`，主动多模态通道）：**
-   * 仅当用户在输入窗主动开启“附带截图”开关时，拉起透明全屏选区遮罩，裁剪后压缩为 WebP（长边 ≤ 1280px）随问题一起发送给多模态模型解析数学公式、架构图或图表。
+4. **按需附带当前画面与预览内裁剪（多模态通道，已提前落地）：**
+   * 呼出捕获窗前锁定非隐私外部前台窗口 `prev_hwnd`，在工作线程通过 `PrintWindow(PW_RENDERFULLCONTENT)`（黑帧回退屏幕 `BitBlt`）抓一帧并立即 RAII 释放全部 GDI 句柄，缩放至长边 ≤ 1280px 压为 JPEG（质量 82，约 60–180KB）暂存 `CaptureScreenshotState::staged_window`；**用户未显式点击「附带画面」或 `Ctrl+V` 贴图前绝不落盘、绝不传给 AI**，取消/提交即释放。
+   * 已挂载画面支持在捕获窗展开预览内直接拖框裁剪（按归一化矩形调用 `crop_capture_screenshot`）及还原整图，且与 L1 文字选区完全正交共存、各自独立移除、预览槽互斥手风琴展开。
+   * 提交时原子写入 `<data_dir>/attachments/<uuid>.jpg` 并将相对路径存入既有 `beacons.image_path`（不存 SQLite BLOB）；删除记录时保留物理文件至 5 秒撤销期满或被覆盖再删，启动时清理无库引用的孤儿附件，14 天过期归档保留图片以支持恢复；Markdown 导出同步复制到 `assets/<uuid>.jpg`。
+   * `LlmClient` 采用 `#[serde(untagged)]` 的 `MessageContent` 枚举（无图时序列化与纯文本一致，有图时仅 `user` 角色发 `text + image_url`）；遇 `400/422` 识别模型不支持视觉时，有文字则自动降级纯文本重试，纯图零字则静默转入 `ready` 留本地查看，切换视觉模型后由原位补算自动补齐。
 
 > **`v0.1` 选区预览与本地来源：** `beacon-capture` 的「已附带选区」胶囊可展开查看实际选区，只有窗口元数据时显示「本地来源」。点击 `×` 清空当前选区和本地来源。SQLite 保留应用名、标题和回跳链接供记录详情与本地 Markdown 使用。后台队列读取用户输入、L1 选区及用户主动补充的重算说明。新捕获的两种 AI 提交路径复用同一套提问构建逻辑，以原话为主，只有保留 L1 选区时才添加选区和相应的指引。
 
@@ -166,7 +169,7 @@ Windows 上浏览器、PDF 阅读器、IDE、笔记软件接口完全碎片化�
    * **模型分层策略：**
      * `Embedding / 轻量主题归类`：使用低成本高速模型（如 `text-embedding-3-small` 或本地小模型）；
      * `意图还原 + 动态视角推演`：使用强推理模型（支持用户分别配置 Fast / Smart 两档端点）。
-   * **结构化输出强约束：** 强制模型通过 `response_format: json_schema`（不支持的兼容模型则通过 System Prompt + 严格 `serde_json` 解析校验）输出固定 JSON 结构（`restored_question`、`hook`、`core_insights`、`modules[]`、`topic_tags`）。解析失败最多重试 2 次；网络异常则保留在 `queued` 状态，由后台 Worker 按指数退避（10s / 30s / 2m / 10m）自动补算。
+   * **结构化输出强约束：** 强制模型通过 `response_format: json_schema`（不支持的兼容模型则通过 System Prompt + 严格 `serde_json` 解析校验）输出固定 JSON 结构（`restored_question`、`hook`、`core_insights`、`modules[]`、`topic_tags`）。`PerspectiveKind` 支持按记录质地弹性匹配 `extend | concept | analogy | action | boundary | mechanism`（同时向下兼容历史记录中的 `challenge | history | mvp`，并通过 `#[serde(other)]` 兜底未知枚举值），提示词要求客观拓展、禁止虚空反驳体与空洞反问句堆砌；解析失败最多重试 2 次；网络异常则保留在 `queued` 状态，由后台 Worker 按指数退避（10s / 30s / 2m / 10m）自动补算。
    * **成本防线：** 单次 L2 视口上下文硬截断 ≤ 1,500 字符；系统内设置**每日推演次数/Token 软上限**（默认如 50 次/日，超限后暂停自动推演并转为手动触发），防止“零字插旗”误操作刷爆 API 额度。
 
 ---
@@ -275,6 +278,7 @@ stateDiagram-v2
 ```
 
 * **已阅（`v0.1`）：** 界面将 `archived` 显示为「已阅」。「标为已阅」沿用 `review_archive_beacon`，在「全部记录」中可恢复为 `ready`。
+* **无 API Key 本地闭环与原位补算（`v0.1`）：** 未配置有效 AI 凭据（且非 `localhost`/`127.0.0.1` 本地端点）时，`submit_beacon` 直接以 `status = 'ready'` 入库并刷新亮光闸门，后台 Worker 也会将历史滞留的 `queued` 记录放行到 `ready` 后静默等待唤醒；`list_ready_cards` 与 `get_ready_card_by_id` 使用 `LEFT JOIN beacon_analyses`，无 AI 线索时 `MarkdownExporter` 自动略去 AI 章节。后续保存 API Key 或切换本地端点唤醒 Worker 后，优先清空常规 `queued` 队列，空闲时对仍在 `ready` 且无 `beacon_analyses` 的卡片按 `created_at DESC` 执行原位补算（通过 `attach_analysis_preserving_status` 写入分析且不篡改用户可能已变更的状态；遇 401/403 暂停自动补算，不将本地卡片改写为 `failed`）。已 `archived`/`exported`/`expired` 的无 AI 记录不参与自动补算，可在「全部记录」手动触发单条生成。
 * **删除与撤销（`v0.1`）：** `delete_beacon` 在 SQLite 事务内读取记录和所有 `beacon_analyses` 版本，再通过外键级联删除。Rust 内存仅保留最近一次删除的完整快照，5 秒到期或进程退出即释放，无需数据库迁移。`undo_delete_beacon` 在同一事务内恢复原 ID、状态、时间戳、现场、批注及整理历史。原状态为 `processing` 时恢复为 `queued` 并唤醒 Worker，Worker 仅在记录仍为 `processing` 时提交结果。删除及撤销均刷新亮光闸门与列表。
 * **撤销提示渐隐（`v0.1`）：** React 在标为已阅与删除的提示到期前 240 毫秒启动 CSS 透明度渐隐，按提示原定期限移除。删除提示使用 IPC 返回的剩余可撤销时间同步倒计时。系统开启减少动画时到期直接收起提示。
 * **深挖池硬上限事务约束：** 执行 `ready -> deep_dive` 时在 SQLite 事务内校验 `SELECT COUNT(*) FROM beacons WHERE status = 'deep_dive'`；若结果 `>= 5`，后端直接返回 `ERR_DEEP_DIVE_POOL_FULL` 及当前 5 条深挖卡列表，前端弹出轻量替换选择浮层，确保数据库层绝对无法突破 5 条上限。
@@ -367,6 +371,8 @@ QueryBeacon/
 │   │   │   ├── fullscreen.rs       # SHQueryUserNotificationState 检测
 │   │   │   └── context/
 │   │   │       ├── l1_selection.rs # UIA TextPattern + 无损剪贴板探测
+│   │   │       ├── clipboard_probe.rs # 剪贴板快照、自动复制与原位恢复
+│   │   │       ├── ole_clipboard.rs # 可独立还原的 OLE 数据格式
 │   │   │       ├── l2_ocr.rs       # 纯内存局部截屏 + WinRT OcrEngine
 │   │   │       └── l3_snip.rs      # 按需局部框选遮罩与 WebP 压缩
 │   │   ├── engine/

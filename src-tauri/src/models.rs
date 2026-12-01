@@ -40,6 +40,18 @@ pub struct CaptureSessionContext {
     pub source_title: String,
     pub source_anchor: Option<String>,
     pub open_latency_ms: u64,
+    #[serde(default)]
+    pub has_staged_screenshot: bool,
+    #[serde(default)]
+    pub has_attached_image: bool,
+    #[serde(default)]
+    pub attached_image_cropped: bool,
+    #[serde(default)]
+    pub attached_image_width: Option<u32>,
+    #[serde(default)]
+    pub attached_image_height: Option<u32>,
+    #[serde(default)]
+    pub attached_image_bytes: Option<usize>,
 }
 
 impl CaptureSessionContext {
@@ -64,8 +76,22 @@ impl Default for CaptureSessionContext {
             source_title: String::new(),
             source_anchor: None,
             open_latency_ms: 0,
+            has_staged_screenshot: false,
+            has_attached_image: false,
+            attached_image_cropped: false,
+            attached_image_width: None,
+            attached_image_height: None,
+            attached_image_bytes: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureImagePreview {
+    pub context: CaptureSessionContext,
+    pub data_url: Option<String>,
+    pub original_data_url: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -78,10 +104,19 @@ pub struct CaptureOpenedPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerspectiveKind {
+    // 新版客观拓展与灵感视角
+    Analogy,
+    Concept,
+    Action,
+    Boundary,
+    // 兼容历史记录中的旧视角枚举
     Mechanism,
     Challenge,
     History,
     Mvp,
+    // 默认拓展视角，同时兼容未知枚举值兜底
+    #[serde(other)]
+    Extend,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +146,7 @@ pub struct ReviewCardItem {
     pub user_note: Option<String>,
     pub context_source: String,
     pub context_text: Option<String>,
+    pub image_path: Option<String>,
     pub source_app: String,
     pub source_title: String,
     pub source_anchor: Option<String>,
@@ -136,6 +172,7 @@ pub struct BeaconRecordItem {
     pub user_note: Option<String>,
     pub context_source: String,
     pub context_text: Option<String>,
+    pub image_path: Option<String>,
     pub source_app: String,
     pub source_title: String,
     pub source_anchor: Option<String>,
@@ -376,5 +413,6 @@ pub struct QueuedBeacon {
     pub input_mode: String,
     pub context_source: String,
     pub context_text: Option<String>,
+    pub image_path: Option<String>,
     pub user_hint: Option<String>,
 }

@@ -3,8 +3,10 @@ import {
   ChevronUp,
   ExternalLink,
   RefreshCw,
+  X,
 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
+import { ipc } from "../../shared/ipc";
 import type { PerspectiveModule } from "../../shared/types";
 import {
   formatContextTime,
@@ -26,6 +28,7 @@ interface QuestionDetailContentProps {
   modules: PerspectiveModule[];
   topicTags: string[];
   contextText?: string | null;
+  imagePath?: string | null;
   sourceApp: string;
   sourceTitle: string;
   sourceAnchor?: string | null;
@@ -39,6 +42,8 @@ interface QuestionDetailContentProps {
   onSaveBeaconText: (id: number, text: string) => Promise<void>;
   onSaveUserNote?: (note: string) => Promise<void>;
   onReanalyzeWithHint?: (hint: string) => Promise<void>;
+  activeTagQuery?: string;
+  onClickTag?: (tag: string) => void;
 }
 
 type AiTabKey = "core" | number;
@@ -104,6 +109,7 @@ export function QuestionDetailContent({
   modules,
   topicTags,
   contextText,
+  imagePath,
   sourceApp,
   sourceTitle,
   sourceAnchor,
@@ -117,12 +123,49 @@ export function QuestionDetailContent({
   onSaveBeaconText,
   onSaveUserNote,
   onReanalyzeWithHint,
+  activeTagQuery,
+  onClickTag,
 }: QuestionDetailContentProps) {
   const [showFullContext, setShowFullContext] = useState(false);
   const [activeAiTab, setActiveAiTab] = useState<AiTabKey>("core");
   const [hintOpen, setHintOpen] = useState(false);
   const [hintDraft, setHintDraft] = useState("");
   const [submittingHint, setSubmittingHint] = useState(false);
+  const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  useEffect(() => {
+    if (!imagePath) {
+      setImageDataUrl(null);
+      setLightboxOpen(false);
+      return;
+    }
+    let active = true;
+    void ipc
+      .getBeaconImageDataUrl(recordKey)
+      .then((url) => {
+        if (active) setImageDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setImageDataUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [imagePath, recordKey]);
+
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setLightboxOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [lightboxOpen]);
 
   useEffect(() => {
     if (!modulesExpanded) {
@@ -145,8 +188,9 @@ export function QuestionDetailContent({
     }
   };
 
-  const primaryTitle = getPrimaryQuestionTitle(rawInput, restoredQuestion, contextText);
-  const flagBadge = getFlagBadgeLabel(rawInput, contextText);
+  const hasImage = Boolean(imagePath);
+  const primaryTitle = getPrimaryQuestionTitle(rawInput, restoredQuestion, contextText, hasImage);
+  const flagBadge = getFlagBadgeLabel(rawInput, contextText, hasImage);
   const aiSubQuestion = getAiSubQuestion(rawInput, restoredQuestion);
   const sourceName = formatSourceName(sourceTitle, sourceApp);
   const trimmedContext = contextText?.trim() ?? "";
@@ -203,35 +247,114 @@ export function QuestionDetailContent({
           onSave={(text) => onSaveBeaconText(recordKey, text)}
         />
 
-        {/* L2：情境记忆轻纸贴条（柔和无框，默认最多露出 2 行） */}
-        {trimmedContext.length > 0 && (
+        {/* L2：情境记忆轻纸贴条（左文右图，0.5 秒唤起当时视觉与文字现场） */}
+        {(trimmedContext.length > 0 || Boolean(imageDataUrl)) && (
           <div
-            className="mt-4 rounded-[10px] px-3.5 py-2.5"
+            className="mt-4 flex items-start justify-between gap-3.5 rounded-[10px] px-3.5 py-2.5"
             style={{ backgroundColor: "var(--bg-subtle-soft)" }}
           >
-            <div
-              className={`text-[12.5px] leading-[1.68] whitespace-pre-wrap ${
-                !showFullContext && isLongContext ? "line-clamp-2" : ""
-              }`}
-              style={{ color: "var(--text-secondary)" }}
-            >
-              “{trimmedContext}”
+            <div className="min-w-0 flex-1">
+              {trimmedContext.length > 0 ? (
+                <>
+                  <div
+                    className={`text-[12.5px] leading-[1.68] whitespace-pre-wrap ${
+                      !showFullContext && isLongContext ? "line-clamp-2" : ""
+                    }`}
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    “{trimmedContext}”
+                  </div>
+                  {isLongContext && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFullContext((v) => !v)}
+                      className="qb-transition mt-1 inline-flex cursor-pointer items-center gap-0.5 border-0 bg-transparent p-0 text-[11px] font-medium hover:opacity-85"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      <span>
+                        {showFullContext
+                          ? "收起现场片段"
+                          : `展开全部现场（${trimmedContext.length} 字）`}
+                      </span>
+                      {showFullContext ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <div className="space-y-0.5 text-[12px]" style={{ color: "var(--text-secondary)" }}>
+                  <div className="font-medium" style={{ color: "var(--text-muted)" }}>
+                    捕获现场画面
+                  </div>
+                  <div>已附带当时的屏幕画面，点击右侧缩略图可放大查看细节。</div>
+                </div>
+              )}
             </div>
-            {isLongContext && (
+
+            {imageDataUrl && (
               <button
                 type="button"
-                onClick={() => setShowFullContext((v) => !v)}
-                className="qb-transition mt-1 inline-flex cursor-pointer items-center gap-0.5 border-0 bg-transparent p-0 text-[11px] font-medium hover:opacity-85"
-                style={{ color: "var(--text-muted)" }}
+                aria-label="放大查看现场截图"
+                title="点击放大查看现场截图"
+                onClick={() => setLightboxOpen(true)}
+                className="qb-transition group relative h-[66px] w-[114px] shrink-0 cursor-pointer overflow-hidden rounded-[8px] border p-0.5 hover:opacity-95"
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  borderColor: "var(--border-hairline)",
+                }}
               >
-                <span>
-                  {showFullContext
-                    ? "收起现场片段"
-                    : `展开全部现场（${trimmedContext.length} 字）`}
+                <img
+                  src={imageDataUrl}
+                  alt="现场截图缩略图"
+                  className="h-full w-full rounded-[6px] object-cover"
+                />
+                <span
+                  className="pointer-events-none absolute right-1 bottom-1 rounded px-1.5 py-[1px] text-[10px] font-medium text-white opacity-80 group-hover:opacity-100"
+                  style={{ backgroundColor: "rgba(28, 25, 23, 0.72)" }}
+                >
+                  放大
                 </span>
-                {showFullContext ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
               </button>
             )}
+          </div>
+        )}
+
+        {lightboxOpen && imageDataUrl && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="现场截图原图预览"
+            onClick={() => setLightboxOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center p-6"
+            style={{ backgroundColor: "rgba(18, 17, 15, 0.74)" }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="flex max-h-[86vh] max-w-[88vw] flex-col gap-2.5 rounded-[14px] border p-3 shadow-2xl"
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                borderColor: "var(--border-float)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-4 text-[12px]">
+                <span className="truncate font-medium" style={{ color: "var(--text-secondary)" }}>
+                  现场截图 · {sourceName}
+                </span>
+                <button
+                  type="button"
+                  aria-label="关闭截图预览"
+                  onClick={() => setLightboxOpen(false)}
+                  className="qb-transition inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent hover:opacity-80"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <img
+                src={imageDataUrl}
+                alt="现场截图原图"
+                className="max-h-[76vh] max-w-[84vw] rounded-[8px] object-contain"
+              />
+            </div>
           </div>
         )}
 
@@ -421,13 +544,45 @@ export function QuestionDetailContent({
                         </ul>
                       )}
                       {topicTags.length > 0 && (
-                        <div
-                          className="mt-1 flex flex-wrap gap-2 text-[11px]"
-                          style={{ color: "var(--text-muted)" }}
-                        >
-                          {topicTags.map((tag, idx) => (
-                            <span key={idx}>#{tag}</span>
-                          ))}
+                        <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-1">
+                          {topicTags.map((tag, idx) => {
+                            const normalizedTag = tag.trim().toLowerCase();
+                            const isActive =
+                              Boolean(activeTagQuery) &&
+                              activeTagQuery!.trim().toLowerCase() === normalizedTag;
+                            if (!onClickTag) {
+                              return (
+                                <span
+                                  key={idx}
+                                  className="text-[11px]"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  #{tag}
+                                </span>
+                              );
+                            }
+                            return (
+                              <button
+                                key={idx}
+                                type="button"
+                                data-topic-tag={tag}
+                                data-active={isActive ? "true" : "false"}
+                                aria-pressed={isActive}
+                                title={
+                                  isActive
+                                    ? `取消按「${tag}」筛选`
+                                    : `在全部记录中搜索「${tag}」`
+                                }
+                                onClick={() => onClickTag(tag)}
+                                className="qb-topic-tag"
+                              >
+                                <span className="qb-topic-tag-hash" aria-hidden="true">
+                                  #
+                                </span>
+                                <span>{tag}</span>
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
                     </div>

@@ -43,10 +43,13 @@ export function isSingleSymbolFlag(rawInput: string): boolean {
 export function getFlagBadgeLabel(
   rawInput: string,
   contextText?: string | null,
+  hasImage = false,
 ): string | null {
   const raw = rawInput.trim();
   if (!raw) {
-    return contextText?.trim() ? "划词插旗" : null;
+    if (contextText?.trim() && hasImage) return "划词+截图插旗";
+    if (contextText?.trim()) return "划词插旗";
+    return hasImage ? "截图插旗" : null;
   }
   return SYMBOL_FLAG_LABELS[raw] ?? null;
 }
@@ -56,6 +59,7 @@ export function getPrimaryQuestionTitle(
   rawInput: string,
   restoredQuestion?: string | null,
   contextText?: string | null,
+  hasImage = false,
 ): string {
   const raw = rawInput.trim();
   if (raw && !isSingleSymbolFlag(raw)) return raw;
@@ -63,6 +67,7 @@ export function getPrimaryQuestionTitle(
   if (restored) return restored;
   const ctx = contextText?.trim();
   if (ctx) return ctx.length > 60 ? `${ctx.slice(0, 60)}…` : ctx;
+  if (hasImage) return "（附带现场截图）";
   return raw || "（空记录）";
 }
 
@@ -85,58 +90,79 @@ export function formatSourceName(sourceTitle: string, sourceApp: string): string
 
 export interface StatusMeta {
   label: string;
+  dot: string;
   color: string;
   bg: string;
+  border: string;
+  hollowDot?: boolean;
   hint: string;
 }
 
 export const STATUS_META: Record<BeaconStatus, StatusMeta> = {
   queued: {
     label: "等待整理",
-    color: "var(--accent-beacon)",
-    bg: "var(--accent-beacon-glow)",
+    dot: "var(--status-ready-dot)",
+    color: "var(--status-ready-fg)",
+    bg: "var(--status-ready-bg)",
+    border: "var(--status-ready-border)",
     hint: "已记下，正在排队等待后台整理",
   },
   processing: {
     label: "整理中",
-    color: "var(--accent-beacon)",
-    bg: "var(--accent-beacon-glow)",
+    dot: "var(--status-ready-dot)",
+    color: "var(--status-ready-fg)",
+    bg: "var(--status-ready-bg)",
+    border: "var(--status-ready-border)",
     hint: "后台正在帮你梳理切入点和参考线索",
   },
   ready: {
     label: "待批阅",
-    color: "var(--accent-beacon)",
-    bg: "var(--accent-beacon-glow)",
+    dot: "var(--status-ready-dot)",
+    color: "var(--status-ready-fg)",
+    bg: "var(--status-ready-bg)",
+    border: "var(--status-ready-border)",
     hint: "已整理好，可以存为笔记或标为已阅。暂时没想透的记录可留在待批阅，14 天后自动归档。",
   },
   expired: {
     label: "已自动归档",
-    color: "var(--text-muted)",
-    bg: "var(--bg-subtle)",
+    dot: "var(--status-archived-dot)",
+    color: "var(--status-archived-fg)",
+    bg: "var(--status-archived-bg)",
+    border: "var(--status-archived-border)",
+    hollowDot: true,
     hint: "超过 14 天未处理已自动收好，不占待批阅位置；随时可恢复",
   },
   failed: {
     label: "整理失败",
-    color: "var(--accent-challenge)",
-    bg: "rgba(234, 88, 12, 0.12)",
+    dot: "var(--status-failed-dot)",
+    color: "var(--status-failed-fg)",
+    bg: "var(--status-failed-bg)",
+    border: "var(--status-failed-border)",
     hint: "请求失败，检查 AI 模型配置后可一键重试",
   },
   exported: {
     label: "已存笔记",
-    color: "var(--accent-save)",
-    bg: "rgba(47, 111, 94, 0.14)",
+    dot: "var(--status-exported-dot)",
+    color: "var(--status-exported-fg)",
+    bg: "var(--status-exported-bg)",
+    border: "var(--status-exported-border)",
     hint: "已写入本地 Markdown 笔记",
   },
   archived: {
     label: "已阅",
-    color: "var(--text-muted)",
-    bg: "var(--bg-subtle)",
+    dot: "var(--status-archived-dot)",
+    color: "var(--status-archived-fg)",
+    bg: "var(--status-archived-bg)",
+    border: "var(--status-archived-border)",
+    hollowDot: true,
     hint: "已完成批阅，随时可恢复到待批阅",
   },
   escalated: {
     label: "已问 AI",
-    color: "var(--text-secondary)",
-    bg: "var(--bg-subtle)",
+    dot: "var(--status-escalated-dot)",
+    color: "var(--status-escalated-fg)",
+    bg: "var(--status-escalated-bg)",
+    border: "var(--status-escalated-border)",
     hint: "已携带上下文直接转去问 AI",
   },
 };
@@ -317,9 +343,10 @@ export function getEscapeTargetName(escapeTargetUrl?: string | null): string {
 }
 
 export function formatRecordAsMarkdown(rec: BeaconRecordItem): string {
-  const title = getPrimaryQuestionTitle(rec.rawInput, rec.restoredQuestion, rec.contextText);
+  const hasImage = Boolean(rec.imagePath);
+  const title = getPrimaryQuestionTitle(rec.rawInput, rec.restoredQuestion, rec.contextText, hasImage);
   const subQuestion = getAiSubQuestion(rec.rawInput, rec.restoredQuestion);
-  const flagBadge = getFlagBadgeLabel(rec.rawInput, rec.contextText);
+  const flagBadge = getFlagBadgeLabel(rec.rawInput, rec.contextText, hasImage);
   const lines: string[] = [`# ${title}`, "", "## 我的想法与现场", ""];
 
   if (flagBadge) {

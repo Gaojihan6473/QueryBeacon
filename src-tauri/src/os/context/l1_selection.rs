@@ -48,12 +48,9 @@ pub fn capture_foreground_context(
     if is_privacy_blocked(&source_app, &source_title, settings) {
         return CaptureSessionContext {
             source: ContextSource::PrivacyBlocked,
-            context_text: None,
-            selection_char_len: 0,
             source_app,
             source_title,
-            source_anchor: None,
-            open_latency_ms: 0,
+            ..Default::default()
         };
     }
 
@@ -71,17 +68,15 @@ pub fn capture_foreground_context(
                 source_app,
                 source_title,
                 source_anchor,
-                open_latency_ms: 0,
+                ..Default::default()
             }
         }
         _ => CaptureSessionContext {
             source: ContextSource::None,
-            context_text: None,
-            selection_char_len: 0,
             source_app,
             source_title,
             source_anchor,
-            open_latency_ms: 0,
+            ..Default::default()
         },
     }
 }
@@ -175,8 +170,7 @@ fn read_selection_and_url(
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation8, IUIAutomation2, TreeScope_Descendants, UIA_ControlTypePropertyId,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_IsOffscreenPropertyId,
-        UIA_ValueValuePropertyId,
+        UIA_EditControlTypeId, UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -222,28 +216,6 @@ fn read_selection_and_url(
         focused
             .and_then(|element| read_scoped_selection(&uia, root, element, None, deadline))
             .or_else(|| {
-                if !is_browser
-                    || Instant::now() >= deadline
-                    || !crate::os::focus::is_window_foreground(hwnd.0 as isize)
-                {
-                    return None;
-                }
-                // Chromium can report a browser pane as focused while the page
-                // holds the text selection in its visible Document element.
-                let document_type = VARIANT::from(UIA_DocumentControlTypeId.0);
-                let visible = VARIANT::from(false);
-                let document = unsafe {
-                    uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &document_type)
-                }
-                .ok()?;
-                let onscreen =
-                    unsafe { uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &visible) }
-                        .ok()?;
-                let condition = unsafe { uia.CreateAndCondition(&document, &onscreen) }.ok()?;
-                let page = unsafe { root.FindFirst(TreeScope_Descendants, &condition) }.ok()?;
-                read_element_selection(&page, None, deadline)
-            })
-            .or_else(|| {
                 if Instant::now() >= deadline
                     || !crate::os::focus::is_window_foreground(hwnd.0 as isize)
                 {
@@ -258,6 +230,14 @@ fn read_selection_and_url(
                     return None;
                 }
                 read_scoped_selection(&uia, root, element, Some(point), deadline)
+            })
+            .or_else(|| {
+                if Instant::now() >= deadline
+                    || !crate::os::focus::is_window_foreground(hwnd.0 as isize)
+                {
+                    return None;
+                }
+                read_visible_document_selection(&uia, root, deadline)
             })
     });
 
@@ -288,6 +268,60 @@ fn read_selection_and_url(
     }
 
     (selection.or_else(copy), anchor)
+}
+
+#[cfg(windows)]
+fn read_visible_document_selection(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation2,
+    root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    use std::time::Instant;
+    use windows::core::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+        UIA_IsOffscreenPropertyId,
+    };
+
+    // Embedded documents may publish selections on their own providers while
+    // focus is on the host app's outer pane.
+    let document_type = VARIANT::from(UIA_DocumentControlTypeId.0);
+    let visible = VARIANT::from(false);
+    let document =
+        unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &document_type) }.ok()?;
+    let onscreen =
+        unsafe { uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &visible) }.ok()?;
+    let condition = unsafe { uia.CreateAndCondition(&document, &onscreen) }.ok()?;
+    let documents = unsafe { root.FindAll(TreeScope_Descendants, &condition) }.ok()?;
+    let count = unsafe { documents.Length() }.ok()?;
+    if !(1..=8).contains(&count) {
+        return None;
+    }
+
+    let mut selections = Vec::new();
+    for index in 0..count {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let element = unsafe { documents.GetElement(index) }.ok()?;
+        if let Some(selection) = read_element_selection(&element, None, deadline) {
+            selections.push(selection);
+        }
+    }
+    // A partial search cannot rule out a competing selection in another pane.
+    if Instant::now() >= deadline {
+        return None;
+    }
+    unambiguous_document_selection(selections)
+}
+
+#[cfg(any(windows, test))]
+fn unambiguous_document_selection(selections: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut selections = selections.into_iter();
+    let first = selections.next()?;
+    selections
+        .all(|selection| selection == first)
+        .then_some(first)
 }
 
 #[cfg(windows)]
@@ -400,7 +434,7 @@ fn read_element_selection(
 
 #[cfg(test)]
 mod tests {
-    use super::is_privacy_blocked;
+    use super::{is_privacy_blocked, unambiguous_document_selection};
     use crate::models::AppSettings;
 
     #[test]
@@ -418,5 +452,25 @@ mod tests {
             "Attention Is All You Need",
             &settings
         ));
+    }
+
+    #[test]
+    fn accepts_a_single_document_selection_or_matching_provider_ranges() {
+        assert_eq!(unambiguous_document_selection([]), None);
+        for selections in [
+            ["selected text"].as_slice(),
+            &["selected text", "selected text"],
+        ] {
+            assert_eq!(
+                unambiguous_document_selection(selections.iter().map(|text| text.to_string())),
+                Some("selected text".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn declines_conflicting_visible_document_selections() {
+        let selections = [String::from("AI reply"), String::from("document preview")];
+        assert_eq!(unambiguous_document_selection(selections), None);
     }
 }
