@@ -1,4 +1,6 @@
-use crate::models::{AnalysisOutput, ContextSource, QueuedBeacon};
+use crate::models::{
+    normalize_topic_tags, AnalysisOutput, ContextSource, QueuedBeacon, MAX_AI_TOPIC_TAGS,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -28,7 +30,7 @@ pub fn build_system_prompt() -> &'static str {
       "content": "该视角下具体、有启发性的客观拓展，60-140字，点到为止，拒绝套话"
     }
   ],
-  "topicTags": ["主题标签1", "主题标签2"]
+  "topicTags": ["原子母题1", "细分切面1"]
 }
 
 请先在内心判断这条记录的质地，再自动匹配最合适的启发方式（绝不千篇一律套用同一模板）：
@@ -44,10 +46,18 @@ pub fn build_system_prompt() -> &'static str {
 2. 【禁止虚空反驳体】严禁动辄使用“A 是 X，但 B 未必是 Y”这类刻意唱反调的辩手句式，不要给用户强加立场再去反驳；
 3. 【禁止用问题回答问题】非备忘类记录的 coreInsights（2-3 条）必须给出实打实的信息增量（现实现象、成熟概念/效应名称、具体例子或思路切口），禁止写满空洞的反问句；
 4. 【模块弹性匹配】仅在确有延展价值时在 modules 中选 1-2 个最能带来灵感的视角；对于简单行动备忘/待办，modules 保持空数组 `[]`，不为了凑模块制造阅读噪音；只有在用户提出强断言或明确质疑时才按需考虑 boundary；
-5. 【克制留白】不求解释得面面俱到，重在言简意赅、客观真诚、能让人产生“换这个角度看有意思”的灵感；切忌编造原文未出现的细节。"#
+5. 【分层原子标签】`topicTags` 输出 2–4 个纯中文/英文短词（简单行动备忘给 1–2 个，严禁带 `#` 号或标点）：
+   - **前 1–2 个必须是原子化上位母题词**（2–4 字通用高频领域词，如 `职场`、`沟通`、`管理`、`心理`、`架构`、`并发`、`前端`、`产品`、`写作`、`投资`、`AI`），**禁止把母题和修饰语焊死成孤立合成词**（例如应拆为 `["职场", "沟通", "个人魅力"]`，而不是只给 `["职场魅力"]`）；
+   - **后 1–2 个给具体细分切面或概念锚点**（2–6 字，如 `乐观锁`、`向上汇报`、`冷启动`），禁止同义重复（不要并列 `职场` 与 `职场发展`）；
+   - 若用户消息末尾提供了已有常用标签参考，语义贴合时优先复用原词以保持归类一致，切勿生搬硬套；
+6. 【克制留白】不求解释得面面俱到，重在言简意赅、客观真诚、能让人产生“换这个角度看有意思”的灵感；切忌编造原文未出现的细节。"#
 }
 
-pub fn build_user_prompt(beacon: &QueuedBeacon, has_image: bool) -> String {
+pub fn build_user_prompt(
+    beacon: &QueuedBeacon,
+    has_image: bool,
+    frequent_tags: &[String],
+) -> String {
     let selection = if beacon.context_source == ContextSource::L1Selection.as_db_str() {
         beacon.context_text.as_deref()
     } else {
@@ -67,6 +77,12 @@ pub fn build_user_prompt(beacon: &QueuedBeacon, has_image: bool) -> String {
     {
         prompt.push_str("\n\n【用户补充说明（优先按此方向重新理解与整理）】\n");
         prompt.push_str(hint);
+    }
+    if !frequent_tags.is_empty() {
+        prompt.push_str(
+            "\n\n【用户已有常用标签参考（语义贴合时优先复用以保持归类一致，无需硬凑）】\n",
+        );
+        prompt.push_str(&frequent_tags.join("、"));
     }
     prompt
 }
@@ -172,6 +188,7 @@ pub fn parse_analysis_json(raw: &str) -> Result<AnalysisOutput, PromptParseError
         .filter(|m| !m.label.is_empty() && !m.content.is_empty())
         .take(2)
         .collect();
+    parsed.topic_tags = normalize_topic_tags(parsed.topic_tags, MAX_AI_TOPIC_TAGS);
 
     if parsed.restored_question.is_empty() || parsed.hook_sentence.is_empty() {
         return Err(PromptParseError::MissingRequiredFields);
@@ -257,18 +274,19 @@ mod tests {
             image_path: None,
             user_hint: Some("侧重探讨减少决策焦虑".to_string()),
         };
-        let prompt = build_user_prompt(&beacon, false);
+        let prompt = build_user_prompt(&beacon, false, &[]);
         assert!(prompt.starts_with(&beacon.raw_input));
         assert!(prompt.contains("侧重探讨减少决策焦虑"));
         assert!(!prompt.contains("按量付费"));
 
         beacon.context_source = "L1_selection".to_string();
-        let prompt = build_user_prompt(&beacon, false);
+        let prompt = build_user_prompt(&beacon, false, &["职场".to_string(), "架构".to_string()]);
         assert!(prompt.starts_with(&format!("【我的原话】\n{}", beacon.raw_input)));
         assert!(prompt.contains("在相关时参考选区"));
         assert!(prompt.contains("按量付费"));
+        assert!(prompt.contains("职场、架构"));
 
-        let dual = build_user_prompt(&beacon, true);
+        let dual = build_user_prompt(&beacon, true, &[]);
         assert!(dual.contains("重点指代片段"));
         assert!(dual.contains("附带画面"));
         assert!(dual.contains("按量付费"));
@@ -285,7 +303,7 @@ mod tests {
             image_path: Some("attachments/demo.jpg".to_string()),
             user_hint: None,
         };
-        let prompt = build_user_prompt(&beacon, true);
+        let prompt = build_user_prompt(&beacon, true, &[]);
         assert!(prompt.contains("附带的屏幕画面"));
         assert!(prompt.contains("思考切入点"));
     }
@@ -327,5 +345,18 @@ mod tests {
         assert!(out.modules.is_empty());
         assert!(out.core_insights.is_empty());
         assert_eq!(out.topic_tags.len(), 2);
+    }
+
+    #[test]
+    fn normalizes_and_dedupes_ai_topic_tags() {
+        let raw = r#"{
+  "restoredQuestion": "测试标签归一化",
+  "hookSentence": "核心线索。",
+  "coreInsights": [],
+  "modules": [],
+  "topicTags": [" #职场 ", "＃AI", "ai", "沟通,", "管理", "多余第五个"]
+}"#;
+        let out = parse_analysis_json(raw).expect("normalized json");
+        assert_eq!(out.topic_tags, vec!["职场", "AI", "沟通", "管理"]);
     }
 }

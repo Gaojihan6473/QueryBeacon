@@ -30,6 +30,39 @@ pub(crate) fn classify_input_mode(raw_input: &str) -> &'static str {
     }
 }
 
+pub(crate) const MAX_AI_TOPIC_TAGS: usize = 4;
+pub(crate) const MAX_USER_TOPIC_TAGS: usize = 8;
+const MAX_TOPIC_TAG_CHARS: usize = 20;
+
+/// 清洗并归一化标签列表：去空白、去前导 `#`/`＃` 与末尾逗号、按大小写不敏感去重并限长限数。
+pub(crate) fn normalize_topic_tags<I, S>(tags: I, max_count: usize) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in tags {
+        let cleaned = raw
+            .as_ref()
+            .trim()
+            .trim_start_matches(['#', '＃'])
+            .trim_end_matches([',', '，', ';', '；'])
+            .trim();
+        if cleaned.is_empty() || cleaned.chars().count() > MAX_TOPIC_TAG_CHARS {
+            continue;
+        }
+        let key = cleaned.to_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned.to_string());
+            if out.len() >= max_count {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureSessionContext {

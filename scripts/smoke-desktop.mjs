@@ -296,8 +296,15 @@ async function run() {
     const deletedRecordNote = "恢复时应保留这条批注";
     const readyRecords = [
       { text: "已阅提示冒烟测试记录", note: null, tags: [] },
-      { text: "切换记录的第二条正文", note: "第二条的批注", tags: ["心流", "认知架构"] },
-      { text: "切换记录的第三条正文", note: "第三条的批注", tags: [] },
+      {
+        text: "切换记录的第二条正文",
+        note: "第二条的批注",
+        tags: ["心流", "认知架构"],
+        modules: [{ kind: "analogy", label: "直观类比", content: "测试类比内容" }],
+        sourceTitle: "上下文来源示例 - Google Gemini",
+        sourceAnchor: "https://example.com",
+      },
+      { text: "切换记录的第三条正文", note: "第三条的批注", tags: ["协作设计"] },
     ];
     const db = new DatabaseSync(path.join(tmpDir, "querybeacon.db"));
     try {
@@ -307,14 +314,17 @@ async function run() {
         VALUES ('smoke-delete-undo', ?, 'normal', 'None', '', '', 'archived', ?, ?, ?, ?)`)
         .run(deletedRecordText, now, now, now, deletedRecordNote);
       const insertReady = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source,
-        source_app, source_title, status, created_at, analyzed_at, expires_at, user_note)
-        VALUES (?, ?, 'normal', 'None', '', '', 'ready', ?, ?, ?, ?)`);
+        source_app, source_title, source_anchor, status, created_at, analyzed_at, expires_at, user_note)
+        VALUES (?, ?, 'normal', 'None', '', ?, ?, 'ready', ?, ?, ?, ?)`);
       const insertAnalysis = db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
         core_insights_json, modules_json, topic_tags_json, model_used, created_at)
-        VALUES (?, '测试问题', '测试线索', '[]', '[]', ?, 'smoke', ?)`);
-      for (const [index, { text, note, tags }] of readyRecords.entries()) {
-        const id = insertReady.run(`smoke-ready-${index}`, text, now - 1000 * (index + 1), now, now + 60_000, note).lastInsertRowid;
-        insertAnalysis.run(id, JSON.stringify(tags), now);
+        VALUES (?, '测试问题', '测试线索', '[]', ?, ?, 'smoke', ?)`);
+      for (const [index, { text, note, tags, modules = [], sourceTitle = "", sourceAnchor = null }] of readyRecords.entries()) {
+        const id = insertReady.run(
+          `smoke-ready-${index}`, text, sourceTitle, sourceAnchor,
+          now - 1000 * (index + 1), now, now + 60_000, note,
+        ).lastInsertRowid;
+        insertAnalysis.run(id, JSON.stringify(modules), JSON.stringify(tags), now);
       }
     } finally {
       db.close();
@@ -588,6 +598,7 @@ async function run() {
       { timeoutMs: 8_000, label: "fresh beacon-review target creation" },
     );
     const review = await attach(reviewTarget, "review");
+    await review.send("Emulation.setFocusEmulationEnabled", { enabled: true });
     await review.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
@@ -647,6 +658,12 @@ async function run() {
     const reviewEditText = "在待批阅更新的正文";
     const recordsEditText = "在全部记录更新的正文";
     const bodyEditor = `document.querySelector('textarea[aria-label="记录正文"]')`;
+    const tagEditor = `document.querySelector('[data-tag-editor="true"]')`;
+    const tagInput = `document.querySelector('input[aria-label="搜索或新建标签"]')`;
+    const pressTagKey = async (key, virtualKeyCode) => {
+      await review.send("Input.dispatchKeyEvent", { type: "keyDown", key, windowsVirtualKeyCode: virtualKeyCode });
+      await review.send("Input.dispatchKeyEvent", { type: "keyUp", key, windowsVirtualKeyCode: virtualKeyCode });
+    };
     const editBeaconText = async (text) => {
       await review.evalJson(`(() => {
         const editor = ${bodyEditor};
@@ -673,7 +690,73 @@ async function run() {
         { timeoutMs: 3_000, label: `one body and one note for the selected record "${text}"` },
       );
     };
-    for (const record of readyRecords) await verifyRecordSwitch(record);
+    const verifyAiDisclosure = async () => {
+      await waitFor(() => review.evalJson(`Array.from(document.querySelectorAll('button')).some(
+        (button) => button.innerText.includes('查看AI线索') && !button.innerText.includes('个视角'),
+      )`), { timeoutMs: 3_000, label: "collapsed AI disclosure omits the perspective count" });
+      await clickButtonByText("查看AI线索");
+      await clickButtonByText("直观类比", true);
+      await waitFor(() => review.evalJson(`document.body.innerText.includes('测试类比内容')`), {
+        timeoutMs: 3_000, label: "expanded AI disclosure still shows the selected perspective",
+      });
+      await clickButtonByText("收起AI线索");
+    };
+    const verifySourceOnlyContext = () => waitFor(
+      () => review.evalJson(`(() => {
+        const clip = document.querySelector('.qb-context-clip');
+        const source = clip?.querySelector('button.qb-source-link');
+        return Boolean(clip?.querySelector('.qb-context-spine') &&
+          clip.querySelector('svg.lucide-quote') &&
+          source?.textContent.includes('源自') && source.textContent.includes('上下文来源示例'));
+      })()`),
+      { timeoutMs: 3_000, label: "source-only detail uses the quote card and a source link" },
+    );
+    for (const record of readyRecords) {
+      await verifyRecordSwitch(record);
+      if (record.modules) await verifyAiDisclosure();
+      if (record.sourceTitle) {
+        await verifySourceOnlyContext();
+        await review.screenshot("smoke_review_source_only.png");
+      }
+    }
+    await verifyRecordSwitch(readyRecords[0]);
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('.qb-context-clip') &&
+        !Array.from(document.querySelectorAll('span')).some((span) => /^\\d+\\s*\\/\\s*\\d+$/.test(span.textContent.trim()))`),
+      { timeoutMs: 3_000, label: "pure thoughts show neither a context card nor a review position badge" },
+    );
+    const queueToggle = (label) => review.evalJson(`document.querySelector('button[aria-label="${label}"]').click()`);
+    await queueToggle("收起待批队列");
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('button[aria-label="展开待批队列"]'))`),
+      { timeoutMs: 3_000, label: "collapsed review queue can be reopened from the detail" },
+    );
+    await queueToggle("展开待批队列");
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('button[aria-label="收起待批队列"]'))`),
+      { timeoutMs: 3_000, label: "review queue restored" },
+    );
+    const addTagTrigger = `document.querySelector('button[aria-label="添加标签"]')`;
+    await review.evalJson(`${addTagTrigger}.click()`);
+    await waitFor(
+      () => review.evalJson(`${tagEditor}?.getAttribute('role') === 'dialog' &&
+        ${tagInput} === document.activeElement && !document.querySelector('[data-editing-tag]')`),
+      { timeoutMs: 3_000, label: "untagged queued record opens the same popover with search focused" },
+    );
+    await review.send("Input.insertText", { text: "未保存的标签" });
+    await verifyRecordSwitch(readyRecords[2]);
+    await verifyRecordSwitch(readyRecords[0]);
+    await review.evalJson(`${addTagTrigger}.click()`);
+    await waitFor(
+      () => review.evalJson(`${tagInput}?.value === '' && ${tagInput} === document.activeElement`),
+      { timeoutMs: 3_000, label: "switching records resets the popover and its uncommitted search" },
+    );
+    await pressTagKey("Escape", 27);
+    await waitFor(
+      () => review.evalJson(`!${tagEditor} && ${addTagTrigger} === document.activeElement`),
+      { timeoutMs: 3_000, label: "Escape closes the popover and restores trigger focus" },
+    );
+    await verifyRecordSwitch(readyRecords[2]);
     const editedThirdRecord = { ...readyRecords[2], text: "切换时自动保存的第三条正文" };
     await editBeaconText(editedThirdRecord.text);
     await verifyRecordSwitch(readyRecords[0]);
@@ -707,39 +790,109 @@ async function run() {
     await review.screenshot("smoke_records.png");
     for (const record of [readyRecords[1], editedThirdRecord]) await verifyRecordSwitch(record);
     await verifyRecordSwitch(readyRecords[1]);
-    await clickButtonByText("查看 AI 辅助线索");
+    await verifySourceOnlyContext();
+    await verifyAiDisclosure();
+    console.log("[smoke] AI disclosure verified in both record views.");
+    // 标题下的只读标签仍可筛选，编辑在独立浮层内完成。
     await waitFor(
-      () => review.evalJson(`Boolean(document.querySelector('button[data-topic-tag="心流"]'))`),
-      { timeoutMs: 3_000, label: "clickable topic tag in AI insights" },
+      () => review.evalJson(`Boolean(document.querySelector('button[data-topic-tag="心流"]')) &&
+        !document.querySelector('button[aria-label="移除标签 心流"]')`),
+      { timeoutMs: 3_000, label: "read-only topic tag below title without delete button" },
     );
     await review.evalJson(`document.querySelector('button[data-topic-tag="心流"]').click()`);
-    const recordsSearch = `document.querySelector('input[placeholder*="搜索记过的问题"]')`;
+    const recordsSearch = `document.querySelector('.qb-search-box input')`;
     await waitFor(
       () =>
         review.evalJson(`(() => {
           const search = ${recordsSearch};
+          const chip = document.querySelector('[data-selected-tag="心流"]');
           const tagBtn = document.querySelector('button[data-topic-tag="心流"]');
           const clearBtn = document.querySelector('button[aria-label="清空搜索"]');
           const items = Array.from(document.querySelectorAll('aside button'));
-          return search?.value === '心流' &&
+          return search?.value === '' &&
+            Boolean(chip) &&
             tagBtn?.getAttribute('data-active') === 'true' &&
             Boolean(clearBtn) &&
             items.length === 1 &&
             items[0].textContent.includes(${JSON.stringify(readyRecords[1].text)});
         })()`),
-      { timeoutMs: 3_000, label: "clicking a topic tag filters records and activates the tag pill" },
+      { timeoutMs: 3_000, label: "clicking a topic tag mounts an inline search token and filters records" },
     );
     await review.evalJson(`document.querySelector('button[data-topic-tag="心流"]').click()`);
     await waitFor(
       () =>
         review.evalJson(`(() => {
-          const search = ${recordsSearch};
+          const chip = document.querySelector('[data-selected-tag="心流"]');
           const items = document.querySelectorAll('aside button');
-          return search?.value === '' && items.length >= 3;
+          return !chip && items.length >= 3;
         })()`),
-      { timeoutMs: 3_000, label: "clicking the active topic tag clears the tag filter" },
+      { timeoutMs: 3_000, label: "clicking the active topic tag clears the inline tag token" },
     );
-    console.log("[smoke] Clicking a #tag pill filters and toggles search cleanly.");
+    const editTagTrigger = `document.querySelector('button[aria-label="编辑标签"]')`;
+    const tagLayout = `JSON.stringify([${bodyEditor}, document.querySelector('button[data-topic-tag="心流"]'),
+      document.querySelector('textarea[aria-label="Markdown 批注"]')].map((element) => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return [x, y, width, height];
+      }))`;
+    const beforeTagEditor = await review.evalJson(tagLayout);
+    await review.evalJson(`${editTagTrigger}.click()`);
+    await waitFor(
+      () => review.evalJson(`(() => {
+        const panel = ${tagEditor};
+        if (!panel || document.activeElement !== ${tagInput}) return false;
+        const box = panel.getBoundingClientRect();
+        const row = ${editTagTrigger}.parentElement.getBoundingClientRect();
+        return ${tagLayout} === ${JSON.stringify(beforeTagEditor)} &&
+          Math.abs(box.left - row.left) <= 1 &&
+          box.width <= 310 && box.right <= innerWidth && box.bottom <= innerHeight &&
+          Boolean(panel.querySelector('[data-tag-suggestion="协作设计"]'));
+      })()`),
+      { timeoutMs: 3_000, label: "popover aligns with tag row, keeps the layout stable and shows reusable tags" },
+    );
+    await review.screenshot("smoke_tag_popover.png");
+    await review.send("Input.insertText", { text: "协作" });
+    await pressTagKey("ArrowDown", 40);
+    await pressTagKey("Enter", 13);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="协作设计"]')) && ${tagInput}?.value === ''`),
+      { timeoutMs: 3_000, label: "keyboard selects the full reusable label rather than creating the search prefix" },
+    );
+    await review.send("Input.insertText", { text: "职场" });
+    await pressTagKey("Enter", 13);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="职场"]')) &&
+        Boolean(document.querySelector('button[data-topic-tag="职场"]')) && ${tagInput}?.value === ''`),
+      { timeoutMs: 3_000, label: "new tag renders immediately in the popover and read-only row" },
+    );
+    await review.evalJson(`document.querySelector('button[aria-label="移除标签 职场"]').click()`);
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('[data-editing-tag="职场"]') &&
+        document.querySelector('[role="status"]')?.textContent === '已移除 #职场'`),
+      { timeoutMs: 3_000, label: "removing tag shows 5s undo toast" },
+    );
+    await review.send("Input.insertText", { text: "之后新增" });
+    await pressTagKey("Enter", 13);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="之后新增"]'))`),
+      { timeoutMs: 3_000, label: "add another tag before undoing a removal" },
+    );
+    await clickButtonByText("撤销", true);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="职场"]')) &&
+        Boolean(document.querySelector('[data-editing-tag="之后新增"]'))`),
+      { timeoutMs: 3_000, label: "undo restores only the removed tag and keeps the subsequent addition" },
+    );
+    const titlePoint = await review.evalJson(`(() => {
+      const box = ${bodyEditor}.getBoundingClientRect();
+      return { x: box.left + 10, y: box.top + 10 };
+    })()`);
+    await review.send("Input.dispatchMouseEvent", { ...titlePoint, type: "mousePressed", button: "left", clickCount: 1 });
+    await review.send("Input.dispatchMouseEvent", { ...titlePoint, type: "mouseReleased", button: "left", clickCount: 1 });
+    await waitFor(
+      () => review.evalJson(`!${tagEditor} && Boolean(document.querySelector('button[data-topic-tag="职场"]'))`),
+      { timeoutMs: 3_000, label: "clicking the document closes the editor and keeps saved tags" },
+    );
+    console.log("[smoke] Tag popover layout, keyboard, reuse, save, dismiss and targeted undo verified in both record views.");
     await review.evalJson(`${recordsSearch}.focus()`);
     await review.send("Input.insertText", { text: reviewEditText });
     await waitForBeaconText(reviewEditText);

@@ -303,6 +303,232 @@ body,
   opacity: 1;
 }
 
+/* 版式 1 · 主标题下方只读标签：常态零 ×、零抖动，点击纯筛选 */
+.qb-read-tag {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-snappy),
+    color 140ms var(--ease-snappy);
+}
+
+.qb-read-tag:hover,
+.qb-read-tag:focus-visible {
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.qb-read-tag[data-active="true"] {
+  background-color: var(--status-ready-bg);
+  color: var(--status-ready-fg);
+  font-weight: 500;
+}
+
+.qb-read-tag-hash {
+  color: var(--accent-beacon);
+  opacity: 0.72;
+  transition: opacity 140ms var(--ease-snappy);
+}
+
+.qb-read-tag:hover .qb-read-tag-hash,
+.qb-read-tag[data-active="true"] .qb-read-tag-hash {
+  opacity: 1;
+}
+
+/* 方案 A1-云边（偏轻）：微暖纸笺底 + 几乎隐形发丝边 + 内嵌圆角琥珀短脊 + 折页渐隐 */
+.qb-context-clip {
+  position: relative;
+  border-radius: 10px;
+  background-color: var(--clip-bg);
+  border: 1px solid var(--clip-border);
+  transition:
+    border-color 180ms var(--ease-snappy),
+    background-color 180ms var(--ease-snappy);
+}
+
+.qb-context-spine {
+  position: absolute;
+  left: 0;
+  top: 13px;
+  bottom: 13px;
+  width: 2px;
+  border-radius: 0 9999px 9999px 0;
+  background-color: var(--clip-spine);
+  pointer-events: none;
+  transition: background-color 180ms var(--ease-snappy);
+}
+
+.qb-context-clip:hover .qb-context-spine {
+  background-color: var(--clip-spine-hover);
+}
+
+.qb-context-fade {
+  position: relative;
+  max-height: 3.6em;
+  overflow: hidden;
+}
+
+.qb-context-fade::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 1.45em;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--clip-bg) 92%);
+}
+
+.qb-source-link {
+  color: var(--text-muted);
+  transition: color 150ms var(--ease-snappy);
+}
+
+.qb-source-link:hover,
+.qb-source-link:focus-visible {
+  color: var(--accent-beacon);
+  outline: none;
+}
+
+.qb-source-link:hover .qb-source-link-title,
+.qb-source-link:focus-visible .qb-source-link-title {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.qb-context-thumb {
+  transition:
+    border-color 160ms var(--ease-snappy),
+    box-shadow 160ms var(--ease-snappy);
+}
+
+.qb-context-thumb:hover,
+.qb-context-thumb:focus-visible {
+  border-color: var(--clip-spine-hover);
+  box-shadow: 0 4px 12px -4px rgba(28, 25, 23, 0.16);
+  outline: none;
+}
+
+.qb-context-thumb-lens {
+  opacity: 0;
+  transform: scale(0.92);
+  transition:
+    opacity 150ms var(--ease-snappy),
+    transform 150ms var(--ease-snappy);
+}
+
+.qb-context-thumb:hover .qb-context-thumb-lens,
+.qb-context-thumb:focus-visible .qb-context-thumb-lens {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.qb-tag-edit-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  opacity: 0.68;
+  cursor: pointer;
+  transition:
+    opacity 140ms var(--ease-snappy),
+    color 140ms var(--ease-snappy),
+    background-color 140ms var(--ease-snappy);
+}
+
+.qb-tag-edit-trigger:hover,
+.qb-tag-edit-trigger[aria-expanded="true"],
+.qb-tag-edit-trigger:focus-visible {
+  opacity: 1;
+  color: var(--text-primary);
+  background-color: var(--bg-subtle);
+}
+
+.qb-tag-icon-action {
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.qb-tag-icon-action:hover,
+.qb-tag-icon-action:focus-visible {
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.qb-tag-search-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-float);
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.qb-tag-search-field:focus-within {
+  border-color: var(--accent-beacon);
+}
+
+.qb-tag-suggestion {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 4px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.qb-tag-suggestion > :first-child {
+  flex-shrink: 0;
+  color: var(--accent-beacon);
+}
+
+.qb-tag-suggestion:hover,
+.qb-tag-suggestion[aria-selected="true"] {
+  background-color: var(--status-ready-bg);
+}
+
+.qb-tag-icon-action[aria-disabled="true"],
+.qb-tag-suggestion[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.qb-tag-popover {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-float);
+  box-shadow: var(--shadow-float);
+}
+
 /* 全部记录搜索框聚焦与标签填入微光反馈 */
 .qb-search-box {
   background-color: var(--bg-subtle);
@@ -326,8 +552,8 @@ body,
 
 @keyframes qbSearchFlash {
   0% {
-    border-color: var(--status-ready-border);
-    box-shadow: 0 0 0 2px var(--accent-beacon-glow);
+    border-color: color-mix(in srgb, var(--status-ready-border) 35%, var(--border-hairline));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-beacon-glow) 40%, transparent);
     background-color: var(--bg-elevated);
   }
   100% {

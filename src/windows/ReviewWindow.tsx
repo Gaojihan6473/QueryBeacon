@@ -20,7 +20,14 @@ import type {
   ThemeMode,
   VoiceCredentialStatus,
 } from "../shared/types";
-import { getEscapeTargetName, isLocalLlmUrl, STATUS_META } from "./review/helpers";
+import {
+  computeTagStats,
+  getEscapeTargetName,
+  isLocalLlmUrl,
+  MAX_USER_TOPIC_TAGS,
+  STATUS_META,
+  type TagSaveUndoInfo,
+} from "./review/helpers";
 import { RecordsTabView } from "./review/RecordsTabView";
 import { ReviewTabView } from "./review/ReviewTabView";
 import { SettingsTabView, type SettingsSection } from "./review/SettingsTabView";
@@ -146,6 +153,7 @@ export function ReviewWindow() {
   const deleteActionPending = useRef(false);
   const refreshSequence = useRef(0);
   const pendingRecordSaves = useRef(new Map<number, Promise<void>>());
+  const tagUndoRef = useRef<{ beaconId: number; tags: string[] } | null>(null);
 
   const showToast = useCallback(
     (
@@ -396,6 +404,50 @@ export function ReviewWindow() {
     }),
     [queueRecordSave, refreshData, showToast],
   );
+
+  const handleSaveBeaconTags = useCallback(
+    (beaconId: number, tags: string[], undoInfo?: TagSaveUndoInfo) =>
+      queueRecordSave(beaconId, async () => {
+        const persistTags = async (next: string[]) => {
+          try {
+            const saved = await ipc.saveBeaconTags(beaconId, next);
+            setCards((prev) => prev.map((card) => (card.id === beaconId ? { ...card, topicTags: saved } : card)));
+            setRecords((prev) => prev.map((record) => (record.id === beaconId ? { ...record, topicTags: saved } : record)));
+            if (tagUndoRef.current?.beaconId === beaconId) tagUndoRef.current.tags = saved;
+            return saved;
+          } catch (err) {
+            showToast(`保存标签失败：${String(err)}`);
+            throw err;
+          }
+        };
+
+        const saved = await persistTags(tags);
+        if (!undoInfo) return;
+        const { removedTag, previousTags } = undoInfo;
+        const undo = { beaconId, tags: saved };
+        tagUndoRef.current = undo;
+        showToast(`已移除 #${removedTag}`, {
+          actionLabel: "撤销",
+          fadeOnTimeout: true,
+          onAction: () => {
+            void queueRecordSave(beaconId, async () => {
+              if (tagUndoRef.current !== undo) return;
+              if (undo.tags.some((tag) => tag.toLowerCase() === removedTag.toLowerCase())) return;
+              if (undo.tags.length >= MAX_USER_TOPIC_TAGS) {
+                showToast(`已达 ${MAX_USER_TOPIC_TAGS} 个标签上限`);
+                return;
+              }
+              const restored = [...undo.tags];
+              restored.splice(previousTags.indexOf(removedTag), 0, removedTag);
+              await persistTags(restored);
+            }).catch(() => undefined);
+          },
+        });
+      }),
+    [queueRecordSave, showToast],
+  );
+
+  const allTagStats = useMemo(() => computeTagStats(records).all, [records]);
 
   const handleCloseReview = useCallback(async () => {
     if (document.activeElement instanceof HTMLTextAreaElement) document.activeElement.blur();
@@ -829,8 +881,8 @@ export function ReviewWindow() {
           <ReviewTabView
             loading={loadingCards}
             cards={cards}
+            availableTags={allTagStats}
             currentCard={currentCard}
-            currentIndex={currentIndex}
             totalInRun={totalInRun}
             sessionExported={sessionExported}
             sessionArchived={sessionArchived}
@@ -865,6 +917,9 @@ export function ReviewWindow() {
             onSaveBeaconText={handleSaveBeaconText}
             onSaveUserNote={async (note) => {
               if (currentCard) await handleSaveUserNote(currentCard.id, note);
+            }}
+            onSaveBeaconTags={async (tags, undoInfo) => {
+              if (currentCard) await handleSaveBeaconTags(currentCard.id, tags, undoInfo);
             }}
             onReanalyzeWithHint={async (hint) => {
               if (currentCard) await handleReanalyzeWithHint(currentCard.id, hint, true);
@@ -932,6 +987,7 @@ export function ReviewWindow() {
             onReanalyzeWithHint={(id, hint) => handleReanalyzeWithHint(id, hint, false)}
             onSaveBeaconText={handleSaveBeaconText}
             onSaveUserNote={handleSaveUserNote}
+            onSaveBeaconTags={handleSaveBeaconTags}
             onDeleteRecord={handleDeleteRecord}
             onEscapeRecord={handleEscapeById}
             onCopyMarkdown={async (text) => {

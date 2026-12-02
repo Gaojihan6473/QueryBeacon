@@ -705,6 +705,7 @@ pub fn run() {
             commands::list_all_records,
             commands::save_user_note,
             commands::save_beacon_text,
+            commands::save_beacon_tags,
             commands::reanalyze_beacon_with_hint,
             commands::review_export_beacon,
             commands::review_archive_beacon,

@@ -120,6 +120,7 @@ pub fn spawn_inference_worker(
                 let _ = app.emit("beacon:data-changed", ());
                 let image_data_url =
                     load_beacon_image_data_url(&data_dir, beacon.image_path.as_deref());
+                let frequent_tags = db.list_frequent_topic_tags(2, 20).unwrap_or_default();
 
                 match client
                     .analyze_beacon(
@@ -128,6 +129,7 @@ pub fn spawn_inference_worker(
                         &settings.llm_model,
                         &beacon,
                         image_data_url.as_deref(),
+                        &frequent_tags,
                     )
                     .await
                 {
@@ -210,6 +212,7 @@ pub fn spawn_inference_worker(
                     processed_any = true;
                     let image_data_url =
                         load_beacon_image_data_url(&data_dir, beacon.image_path.as_deref());
+                    let frequent_tags = db.list_frequent_topic_tags(2, 20).unwrap_or_default();
                     match client
                         .analyze_beacon(
                             &settings.llm_base_url,
@@ -217,6 +220,7 @@ pub fn spawn_inference_worker(
                             &settings.llm_model,
                             &beacon,
                             image_data_url.as_deref(),
+                            &frequent_tags,
                         )
                         .await
                     {

@@ -88,6 +88,48 @@ export function formatSourceName(sourceTitle: string, sourceApp: string): string
   return title || app || "纯独立念头";
 }
 
+export interface SourceAttribution {
+  primary: string;
+  secondary: string | null;
+  full: string;
+  isPureThought: boolean;
+}
+
+const TRAILING_BROWSER_SUFFIX_RE =
+  /\s+[-–—]\s+(?:Google Chrome|Microsoft\u200b?\s*Edge|Mozilla Firefox|Brave|Arc|Opera|Vivaldi|Safari|360安全浏览器|QQ浏览器)(?:\s*\([^)]*\))?$/i;
+
+/**
+ * 视觉提纯来源标题：剥离尾部常见浏览器壳名称，并将剩余末段站名/应用拆作次级后缀。
+ * 原始全名保留在 full 中供 title 提示使用。
+ */
+export function formatSourceAttribution(
+  sourceTitle: string,
+  sourceApp: string,
+): SourceAttribution {
+  const rawTitle = sourceTitle.trim();
+  const rawApp = sourceApp.trim();
+  const full = rawTitle || rawApp || "纯独立念头";
+  if (!rawTitle && !rawApp) {
+    return { primary: "纯独立念头", secondary: null, full, isPureThought: true };
+  }
+  if (!rawTitle) {
+    return { primary: rawApp, secondary: null, full, isPureThought: false };
+  }
+
+  const cleaned = rawTitle.replace(TRAILING_BROWSER_SUFFIX_RE, "").trim() || rawTitle;
+  const parts = cleaned
+    .split(/\s+[-–—]\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    const secondary = parts[parts.length - 1];
+    const primary = parts.slice(0, -1).join(" - ");
+    return { primary, secondary, full, isPureThought: false };
+  }
+
+  return { primary: cleaned, secondary: null, full, isPureThought: false };
+}
+
 export interface StatusMeta {
   label: string;
   dot: string;
@@ -388,4 +430,59 @@ export function formatRecordAsMarkdown(rec: BeaconRecordItem): string {
   }
 
   return lines.join("\n").trim();
+}
+
+export interface TagStat {
+  tag: string;
+  count: number;
+}
+
+export interface TagSaveUndoInfo {
+  removedTag: string;
+  previousTags: string[];
+}
+
+export const MAX_USER_TOPIC_TAGS = 8;
+const MAX_TOPIC_TAG_CHARS = 20;
+
+export function normalizeTagInput(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^[#＃]+/, "")
+    .replace(/[,，;；]+$/, "")
+    .trim();
+  if (!cleaned || Array.from(cleaned).length > MAX_TOPIC_TAG_CHARS) {
+    return "";
+  }
+  return cleaned;
+}
+
+export function computeTagStats(
+  records: readonly { topicTags: readonly string[] }[],
+): { all: TagStat[]; frequent: TagStat[]; single: TagStat[] } {
+  const map = new Map<string, TagStat>();
+  for (const rec of records) {
+    const seenInRecord = new Set<string>();
+    for (const raw of rec.topicTags) {
+      const cleaned = normalizeTagInput(raw);
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (seenInRecord.has(key)) continue;
+      seenInRecord.add(key);
+      const prev = map.get(key);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        map.set(key, { tag: cleaned, count: 1 });
+      }
+    }
+  }
+  const all = Array.from(map.values()).sort(
+    (a, b) => b.count - a.count || a.tag.localeCompare(b.tag, "zh-CN"),
+  );
+  return {
+    all,
+    frequent: all.filter((item) => item.count >= 2),
+    single: all.filter((item) => item.count === 1),
+  };
 }

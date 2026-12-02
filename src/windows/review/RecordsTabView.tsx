@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FolderOpen,
+  Hash,
   Inbox,
   Loader2,
   RefreshCw,
@@ -17,11 +18,13 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BeaconRecordItem, BeaconStatus } from "../../shared/types";
 import {
+  computeTagStats,
   formatShortTime,
   formatSourceName,
   formatRecordAsMarkdown,
   getPrimaryQuestionTitle,
   STATUS_META,
+  type TagSaveUndoInfo,
 } from "./helpers";
 import { QuestionDetailContent } from "./QuestionDetailContent";
 import { StatusBadge, StatusDot } from "./StatusBadge";
@@ -48,6 +51,7 @@ interface RecordsTabViewProps {
   onReanalyzeWithHint: (id: number, hint: string) => Promise<void>;
   onSaveBeaconText: (id: number, text: string) => Promise<void>;
   onSaveUserNote: (id: number, note: string) => Promise<void>;
+  onSaveBeaconTags: (id: number, tags: string[], undoInfo?: TagSaveUndoInfo) => Promise<void>;
   onDeleteRecord: (id: number) => Promise<void>;
   onEscapeRecord: (id: number) => Promise<void>;
   onCopyMarkdown: (text: string) => Promise<void>;
@@ -77,6 +81,7 @@ export function RecordsTabView({
   onReanalyzeWithHint,
   onSaveBeaconText,
   onSaveUserNote,
+  onSaveBeaconTags,
   onDeleteRecord,
   onEscapeRecord,
   onCopyMarkdown,
@@ -88,7 +93,12 @@ export function RecordsTabView({
   onConsumeInitialTagSearch,
 }: RecordsTabViewProps) {
   const [filter, setFilter] = useState<FilterKey>("all");
-  const [query, setQuery] = useState(() => initialTagSearch?.tag ?? "");
+  const [query, setQuery] = useState("");
+  const [selectedTags, setSelectedTags] = useState<string[]>(() =>
+    initialTagSearch?.tag ? [initialTagSearch.tag.trim()].filter(Boolean) : [],
+  );
+  const [tagSuggestOpen, setTagSuggestOpen] = useState(false);
+  const [showSinglesInSuggest, setShowSinglesInSuggest] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(
     () => initialTagSearch?.recordId ?? null,
   );
@@ -98,6 +108,7 @@ export function RecordsTabView({
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [searchFlashing, setSearchFlashing] = useState(false);
+  const searchBoxContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchFlashTimerRef = useRef<number | null>(null);
 
@@ -125,10 +136,27 @@ export function RecordsTabView({
   }, []);
 
   useEffect(() => {
+    if (!tagSuggestOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        searchBoxContainerRef.current &&
+        !searchBoxContainerRef.current.contains(event.target as Node)
+      ) {
+        setTagSuggestOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    return () => window.removeEventListener("mousedown", onMouseDown);
+  }, [tagSuggestOpen]);
+
+  useEffect(() => {
     if (!initialTagSearch) return;
+    const cleaned = initialTagSearch.tag.trim();
     setEditedTextId(null);
     setFilter("all");
-    setQuery(initialTagSearch.tag);
+    setQuery("");
+    setSelectedTags(cleaned ? [cleaned] : []);
+    setTagSuggestOpen(false);
     if (initialTagSearch.recordId !== undefined) {
       setSelectedId(initialTagSearch.recordId);
     }
@@ -136,49 +164,71 @@ export function RecordsTabView({
     onConsumeInitialTagSearch?.();
   }, [initialTagSearch, onConsumeInitialTagSearch, triggerSearchFlash]);
 
-  const handleClickTag = useCallback(
-    (tag: string) => {
+  const toggleSelectedTag = useCallback(
+    (tag: string, resetFilterOnAdd = false) => {
       const normalized = tag.trim();
       if (!normalized) return;
+      const lower = normalized.toLowerCase();
       setEditedTextId(null);
-      if (query.trim().toLowerCase() === normalized.toLowerCase()) {
-        setQuery("");
-        return;
-      }
-      setFilter("all");
-      setQuery(normalized);
-      triggerSearchFlash();
+      setSelectedTags((prev) => {
+        const exists = prev.some((t) => t.toLowerCase() === lower);
+        if (exists) {
+          return prev.filter((t) => t.toLowerCase() !== lower);
+        }
+        if (resetFilterOnAdd) {
+          setFilter("all");
+        }
+        triggerSearchFlash();
+        return [...prev, normalized];
+      });
     },
-    [query, triggerSearchFlash],
+    [triggerSearchFlash],
   );
 
-  const counts = useMemo(() => {
-    const c = {
-      all: records.length,
-      ready: 0,
-      exported: 0,
-      archived: 0,
-      expired: 0,
-      escalated: 0,
-      processing: 0,
-      failed: 0,
-    };
-    for (const r of records) {
-      if (r.status === "queued" || r.status === "processing") c.processing++;
-      else if (r.status === "failed") c.failed++;
-      else if (r.status === "ready") c.ready++;
-      else if (r.status === "exported") c.exported++;
-      else if (r.status === "archived") c.archived++;
-      else if (r.status === "expired") c.expired++;
-      else if (r.status === "escalated") c.escalated++;
-    }
-    return c;
-  }, [records]);
+  const handleClickTag = useCallback(
+    (tag: string) => {
+      setTagSuggestOpen(false);
+      toggleSelectedTag(tag, true);
+    },
+    [toggleSelectedTag],
+  );
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+  const tagStats = useMemo(() => computeTagStats(records), [records]);
+
+  const isHashPrefixSearch = useMemo(
+    () => tagSuggestOpen && /^[#＃]/.test(query.trim()),
+    [query, tagSuggestOpen],
+  );
+
+  const hashFilterKeyword = useMemo(
+    () => (isHashPrefixSearch ? query.trim().replace(/^[#＃]+/, "").trim().toLowerCase() : ""),
+    [isHashPrefixSearch, query],
+  );
+
+  const frequentSuggestions = useMemo(
+    () =>
+      tagStats.frequent.filter(
+        (item) => !hashFilterKeyword || item.tag.toLowerCase().includes(hashFilterKeyword),
+      ),
+    [hashFilterKeyword, tagStats.frequent],
+  );
+
+  const singleSuggestions = useMemo(
+    () =>
+      tagStats.single.filter(
+        (item) => !hashFilterKeyword || item.tag.toLowerCase().includes(hashFilterKeyword),
+      ),
+    [hashFilterKeyword, tagStats.single],
+  );
+
+  const matchedByContent = useMemo(() => {
+    const q = isHashPrefixSearch ? "" : query.trim().toLowerCase();
+    const requiredTags = selectedTags.map((t) => t.trim().toLowerCase()).filter(Boolean);
     return records.filter((rec) => {
-      if (!matchesFilter(rec.status, filter)) return false;
+      if (requiredTags.length > 0) {
+        const recordTagsLower = new Set(rec.topicTags.map((t) => t.trim().toLowerCase()));
+        if (!requiredTags.every((t) => recordTagsLower.has(t))) return false;
+      }
       if (!q) return true;
       const haystack = [
         rec.rawInput,
@@ -193,7 +243,35 @@ export function RecordsTabView({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [filter, query, records]);
+  }, [isHashPrefixSearch, query, records, selectedTags]);
+
+  const counts = useMemo(() => {
+    const c = {
+      all: matchedByContent.length,
+      ready: 0,
+      exported: 0,
+      archived: 0,
+      expired: 0,
+      escalated: 0,
+      processing: 0,
+      failed: 0,
+    };
+    for (const r of matchedByContent) {
+      if (r.status === "queued" || r.status === "processing") c.processing++;
+      else if (r.status === "failed") c.failed++;
+      else if (r.status === "ready") c.ready++;
+      else if (r.status === "exported") c.exported++;
+      else if (r.status === "archived") c.archived++;
+      else if (r.status === "expired") c.expired++;
+      else if (r.status === "escalated") c.escalated++;
+    }
+    return c;
+  }, [matchedByContent]);
+
+  const filtered = useMemo(
+    () => matchedByContent.filter((rec) => matchesFilter(rec.status, filter)),
+    [filter, matchedByContent],
+  );
 
   const editedSelection = selectedId !== null && selectedId === editedTextId
     ? records.find((record) => record.id === selectedId && matchesFilter(record.status, filter))
@@ -275,45 +353,241 @@ export function RecordsTabView({
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* 顶部搜索与精简状态筛选栏 */}
+      {/* 顶部搜索（方案 B 内联 #tag Token）与精简状态筛选栏 */}
       <div
         className="flex shrink-0 flex-col gap-2.5 px-5 py-3"
         style={{ borderBottom: "1px solid var(--border-hairline)" }}
       >
         <div className="flex items-center gap-2">
-          <div
-            className={`qb-search-box flex flex-1 items-center gap-2 rounded-[8px] px-3 py-1.5 ${
-              searchFlashing ? "qb-search-flash" : ""
-            }`}
-          >
-            <Search size={14} className="shrink-0" style={{ color: "var(--text-muted)" }} />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={query}
-              onChange={(e) => {
-                setEditedTextId(null);
-                setQuery(e.target.value);
-              }}
-              placeholder="搜索记过的问题、想法、批注、标签或来源..."
-              className="w-full border-0 bg-transparent text-[13px] outline-none select-text"
-              style={{ color: "var(--text-primary)" }}
-            />
-            {query.length > 0 && (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                title="清空搜索"
-                onClick={() => {
+          <div ref={searchBoxContainerRef} className="relative min-w-0 flex-1">
+            <div
+              className={`qb-search-box flex flex-wrap items-center gap-1.5 rounded-[8px] px-3 py-1.5 ${
+                searchFlashing ? "qb-search-flash" : ""
+              }`}
+            >
+              <Search size={14} className="shrink-0" style={{ color: "var(--text-muted)" }} />
+
+              {selectedTags.map((tag) => (
+                <span
+                  key={tag}
+                  data-selected-tag={tag}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-[6px] px-1.5 py-[1px] text-[11.5px] font-medium"
+                  style={{
+                    backgroundColor: "var(--status-ready-bg)",
+                    color: "var(--status-ready-fg)",
+                    border: "1px solid var(--status-ready-border)",
+                  }}
+                >
+                  <span style={{ color: "var(--accent-beacon)" }}>#</span>
+                  <span>{tag}</span>
+                  <button
+                    type="button"
+                    aria-label={`取消标签筛选 ${tag}`}
+                    title={`取消 #${tag}`}
+                    onClick={() => toggleSelectedTag(tag)}
+                    className="ml-0.5 inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 hover:opacity-75"
+                    style={{ color: "inherit" }}
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={query}
+                onChange={(e) => {
+                  const nextValue = e.target.value;
                   setEditedTextId(null);
-                  setQuery("");
-                  searchInputRef.current?.focus();
+                  setQuery(nextValue);
+                  if (/^[#＃]/.test(nextValue.trim()) && tagStats.all.length > 0) {
+                    setTagSuggestOpen(true);
+                  }
                 }}
-                className="qb-transition inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--text-muted)" }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Backspace" && query === "" && selectedTags.length > 0) {
+                    e.preventDefault();
+                    setEditedTextId(null);
+                    setSelectedTags((prev) => prev.slice(0, -1));
+                  } else if (e.key === "Escape" && tagSuggestOpen) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTagSuggestOpen(false);
+                  }
+                }}
+                placeholder={
+                  selectedTags.length > 0
+                    ? "继续输入关键词，或按 Backspace 移除标签..."
+                    : "搜索记过的问题、想法、批注，或输入 # 选标签..."
+                }
+                className="min-w-[120px] flex-1 border-0 bg-transparent text-[13px] outline-none select-text"
+                style={{ color: "var(--text-primary)" }}
+              />
+
+              {(query.length > 0 || selectedTags.length > 0) && (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  title="清空搜索与标签筛选"
+                  onClick={() => {
+                    setEditedTextId(null);
+                    setQuery("");
+                    setSelectedTags([]);
+                    setTagSuggestOpen(false);
+                    searchInputRef.current?.focus();
+                  }}
+                  className="qb-transition inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent hover:bg-[var(--bg-subtle)]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <X size={12} />
+                </button>
+              )}
+
+              {tagStats.all.length > 0 && (
+                <button
+                  type="button"
+                  aria-label="按标签筛选"
+                  aria-expanded={tagSuggestOpen}
+                  title="选择 # 标签筛选（支持多选叠加）"
+                  onClick={() => setTagSuggestOpen((v) => !v)}
+                  className="qb-transition inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[6px] border-0 px-1.5 py-0.5 text-[11.5px] font-medium hover:opacity-90"
+                  style={{
+                    backgroundColor: tagSuggestOpen ? "var(--bg-elevated)" : "transparent",
+                    color:
+                      tagSuggestOpen || selectedTags.length > 0
+                        ? "var(--status-ready-fg)"
+                        : "var(--text-muted)",
+                  }}
+                >
+                  <Hash size={11} style={{ color: "var(--accent-beacon)" }} />
+                  <span>标签</span>
+                </button>
+              )}
+            </div>
+
+            {tagSuggestOpen && tagStats.all.length > 0 && (
+              <div
+                className="qb-tag-popover absolute right-0 left-0 z-30 mt-1.5 rounded-[10px] p-2.5"
+                role="region"
+                aria-label="标签筛选列表"
               >
-                <X size={12} />
-              </button>
+                <div
+                  className="mb-2 flex items-center justify-between px-0.5 text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <span>
+                    {frequentSuggestions.length > 0
+                      ? "高频主题（≥ 2 条 · 支持多选叠加）"
+                      : "全部标签（支持多选叠加）"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTagSuggestOpen(false)}
+                    className="cursor-pointer border-0 bg-transparent p-0 text-[11px] hover:opacity-80"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    收起
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {(frequentSuggestions.length > 0
+                    ? frequentSuggestions
+                    : singleSuggestions
+                  ).map((item) => {
+                    const picked = selectedTags.some(
+                      (t) => t.toLowerCase() === item.tag.toLowerCase(),
+                    );
+                    return (
+                      <button
+                        key={item.tag}
+                        type="button"
+                        data-suggest-tag={item.tag}
+                        onClick={() => {
+                          toggleSelectedTag(item.tag);
+                          if (/^[#＃]/.test(query.trim())) setQuery("");
+                        }}
+                        className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px]"
+                        style={{
+                          backgroundColor: picked
+                            ? "var(--status-ready-bg)"
+                            : "var(--bg-subtle)",
+                          color: picked
+                            ? "var(--status-ready-fg)"
+                            : "var(--text-primary)",
+                          border: picked
+                            ? "1px solid var(--status-ready-border)"
+                            : "1px solid var(--border-hairline)",
+                          fontWeight: picked ? 500 : 400,
+                        }}
+                      >
+                        <span style={{ color: "var(--accent-beacon)" }}>#</span>
+                        <span>{item.tag}</span>
+                        <span className="qb-mono text-[10.5px] opacity-65">{item.count}</span>
+                      </button>
+                    );
+                  })}
+                  {frequentSuggestions.length === 0 && singleSuggestions.length === 0 && (
+                    <span className="px-1 text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                      没有匹配的标签
+                    </span>
+                  )}
+                </div>
+
+                {frequentSuggestions.length > 0 && singleSuggestions.length > 0 && (
+                  <div
+                    className="mt-2.5 pt-2"
+                    style={{ borderTop: "1px solid var(--border-hairline)" }}
+                  >
+                    {!showSinglesInSuggest && !hashFilterKeyword ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowSinglesInSuggest(true)}
+                        className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] hover:opacity-80"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        展开其余 {singleSuggestions.length} 个单次标签 ▾
+                      </button>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {singleSuggestions.map((item) => {
+                          const picked = selectedTags.some(
+                            (t) => t.toLowerCase() === item.tag.toLowerCase(),
+                          );
+                          return (
+                            <button
+                              key={item.tag}
+                              type="button"
+                              data-suggest-tag={item.tag}
+                              onClick={() => {
+                                toggleSelectedTag(item.tag);
+                                if (/^[#＃]/.test(query.trim())) setQuery("");
+                              }}
+                              className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px]"
+                              style={{
+                                backgroundColor: picked
+                                  ? "var(--status-ready-bg)"
+                                  : "transparent",
+                                color: picked
+                                  ? "var(--status-ready-fg)"
+                                  : "var(--text-secondary)",
+                                border: picked
+                                  ? "1px solid var(--status-ready-border)"
+                                  : "1px solid var(--border-hairline)",
+                              }}
+                            >
+                              <span className="opacity-65">#</span>
+                              <span>{item.tag}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -496,6 +770,7 @@ export function RecordsTabView({
                     coreInsights={selected.coreInsights}
                     modules={selected.modules}
                     topicTags={selected.topicTags}
+                    availableTags={tagStats.all}
                     contextText={selected.contextText}
                     imagePath={selected.imagePath}
                     sourceApp={selected.sourceApp}
@@ -505,15 +780,18 @@ export function RecordsTabView({
                     modulesExpanded={modulesExpanded}
                     onToggleModules={() => setModulesExpanded((v) => !v)}
                     onOpenAnchor={(anchor) => void onOpenAnchor(anchor)}
-                    activeTagQuery={query}
+                    activeTags={selectedTags}
                     onClickTag={handleClickTag}
                     onSaveUserNote={(note) => onSaveUserNote(selected.id, note)}
+                    onSaveTags={(tags, undoInfo) =>
+                      onSaveBeaconTags(selected.id, tags, undoInfo)
+                    }
                     onReanalyzeWithHint={
                       selected.hookSentence
                         ? (hint) => onReanalyzeWithHint(selected.id, hint)
                         : undefined
                     }
-                    metaPrefix={<StatusBadge status={selected.status} variant="detail" />}
+                    metaPrefix={<StatusBadge status={selected.status} variant="quiet" />}
                     emptyNotice={
                       selected.status === "failed" ||
                       selected.status === "escalated" ||

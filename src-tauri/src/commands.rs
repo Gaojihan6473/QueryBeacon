@@ -827,6 +827,21 @@ pub fn save_user_note(
 }
 
 #[tauri::command]
+pub fn save_beacon_tags(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+    tags: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let saved = state
+        .db
+        .update_beacon_tags(beacon_id, &tags)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(saved)
+}
+
+#[tauri::command]
 pub fn reanalyze_beacon_with_hint(
     app: AppHandle,
     state: State<'_, AppState>,

@@ -110,6 +110,9 @@ export const ipc = {
   saveUserNote: (beaconId: number, userNote: string): Promise<string | null> =>
     invoke<string | null>("save_user_note", { beaconId, userNote }),
 
+  saveBeaconTags: (beaconId: number, tags: string[]): Promise<string[]> =>
+    invoke<string[]>("save_beacon_tags", { beaconId, tags }),
+
   reanalyzeBeaconWithHint: (beaconId: number, hint: string): Promise<void> =>
     invoke<void>("reanalyze_beacon_with_hint", { beaconId, hint }),
 

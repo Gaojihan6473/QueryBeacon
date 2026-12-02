@@ -16,14 +16,16 @@ import {
   formatShortTime,
   formatSourceName,
   getPrimaryQuestionTitle,
+  type TagSaveUndoInfo,
+  type TagStat,
 } from "./helpers";
 import { QuestionDetailContent } from "./QuestionDetailContent";
 
 interface ReviewTabViewProps {
   loading: boolean;
   cards: ReviewCardItem[];
+  availableTags: TagStat[];
   currentCard: ReviewCardItem | null;
-  currentIndex: number;
   totalInRun: number;
   sessionExported: number;
   sessionArchived: number;
@@ -43,6 +45,7 @@ interface ReviewTabViewProps {
   onArchive: (reason: DiscardReason) => void;
   onSaveBeaconText: (id: number, text: string) => Promise<void>;
   onSaveUserNote: (note: string) => Promise<void>;
+  onSaveBeaconTags: (tags: string[], undoInfo?: TagSaveUndoInfo) => Promise<void>;
   onReanalyzeWithHint: (hint: string) => Promise<void>;
   onEscapeCurrent: () => void;
   onRetryFailed: () => void;
@@ -56,8 +59,8 @@ interface ReviewTabViewProps {
 export function ReviewTabView({
   loading,
   cards,
+  availableTags,
   currentCard,
-  currentIndex,
   totalInRun,
   sessionExported,
   sessionArchived,
@@ -77,6 +80,7 @@ export function ReviewTabView({
   onArchive,
   onSaveBeaconText,
   onSaveUserNote,
+  onSaveBeaconTags,
   onReanalyzeWithHint,
   onEscapeCurrent,
   onRetryFailed,
@@ -301,6 +305,7 @@ export function ReviewTabView({
                   coreInsights={currentCard.coreInsights.slice(0, 3)}
                   modules={currentCard.modules}
                   topicTags={currentCard.topicTags}
+                  availableTags={availableTags}
                   contextText={currentCard.contextText}
                   imagePath={currentCard.imagePath}
                   sourceApp={currentCard.sourceApp}
@@ -313,6 +318,7 @@ export function ReviewTabView({
                   onOpenAnchor={onOpenAnchor}
                   onClickTag={onClickTag}
                   onSaveUserNote={onSaveUserNote}
+                  onSaveTags={onSaveBeaconTags}
                   onReanalyzeWithHint={currentCard.hookSentence ? onReanalyzeWithHint : undefined}
                   emptyNotice={
                     needsApiKey ? (
@@ -411,30 +417,22 @@ export function ReviewTabView({
                     )
                   }
                   metaPrefix={
-                    <div className="flex shrink-0 items-center gap-2">
-                      {queueCollapsed && (
-                        <button
-                          type="button"
-                          title="展开待批队列 ( [ )"
-                          aria-label="展开待批队列"
-                          onClick={onToggleQueueCollapsed}
-                          className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 py-0.5 text-[11px] font-medium hover:opacity-85"
-                          style={{
-                            backgroundColor: "var(--bg-subtle)",
-                            color: "var(--text-secondary)",
-                          }}
-                        >
-                          <PanelLeftOpen size={12} />
-                          <span>列表 ({cards.length})</span>
-                        </button>
-                      )}
-                      <span
-                        className="qb-mono text-[11.5px] font-medium"
-                        style={{ color: "var(--text-secondary)" }}
+                    queueCollapsed && (
+                      <button
+                        type="button"
+                        title="展开待批队列 ( [ )"
+                        aria-label="展开待批队列"
+                        onClick={onToggleQueueCollapsed}
+                        className="qb-transition inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 py-0.5 text-[11px] font-medium hover:opacity-85"
+                        style={{
+                          backgroundColor: "var(--bg-subtle)",
+                          color: "var(--text-secondary)",
+                        }}
                       >
-                        {currentIndex + 1} / {cards.length}
-                      </span>
-                    </div>
+                        <PanelLeftOpen size={12} />
+                        <span>列表 ({cards.length})</span>
+                      </button>
+                    )
                   }
                 />
               </div>

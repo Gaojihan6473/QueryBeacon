@@ -192,6 +192,7 @@ impl LlmClient {
         model: &str,
         beacon: &QueuedBeacon,
         image_data_url: Option<&str>,
+        frequent_tags: &[String],
     ) -> Result<(AnalysisOutput, i64), LlmError> {
         if api_key.trim().is_empty() && !is_local_endpoint(base_url) {
             return Err(LlmError::MissingApiKey);
@@ -218,7 +219,7 @@ impl LlmClient {
         let mut active_image = image_data_url.filter(|s| !s.trim().is_empty());
 
         for attempt in 0..3 {
-            let mut user_prompt = build_user_prompt(beacon, active_image.is_some());
+            let mut user_prompt = build_user_prompt(beacon, active_image.is_some(), frequent_tags);
             let mut resp = send(&build_chat_request(
                 model,
                 attempt,
@@ -241,7 +242,7 @@ impl LlmClient {
                         return Err(LlmError::VisionNotSupported);
                     }
                     active_image = None;
-                    user_prompt = build_user_prompt(beacon, false);
+                    user_prompt = build_user_prompt(beacon, false, frequent_tags);
                     resp = send(&build_chat_request(
                         model,
                         attempt,
@@ -273,7 +274,7 @@ impl LlmClient {
                                 return Err(LlmError::VisionNotSupported);
                             }
                             active_image = None;
-                            user_prompt = build_user_prompt(beacon, false);
+                            user_prompt = build_user_prompt(beacon, false, frequent_tags);
                             resp = send(&build_chat_request(
                                 model,
                                 attempt,

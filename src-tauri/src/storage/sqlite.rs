@@ -1,10 +1,11 @@
 use crate::models::{
-    classify_input_mode, AnalysisOutput, AppSettings, BeaconRecordItem, CaptureSessionContext,
-    DiscardReason, PerspectiveModule, QueuedBeacon, ReviewCardItem, TelemetrySummary,
+    classify_input_mode, normalize_topic_tags, AnalysisOutput, AppSettings, BeaconRecordItem,
+    CaptureSessionContext, DiscardReason, PerspectiveModule, QueuedBeacon, ReviewCardItem,
+    TelemetrySummary, MAX_USER_TOPIC_TAGS,
 };
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -168,6 +169,20 @@ impl Database {
             let now = Utc::now().timestamp_millis();
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![now],
+            )?;
+        }
+
+        if current_version < 3 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE beacons ADD COLUMN custom_tags_json TEXT;
+                COMMIT;",
+            )?;
+
+            let now = Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
                 params![now],
             )?;
         }
@@ -560,6 +575,70 @@ impl Database {
         Ok(value)
     }
 
+    pub fn update_beacon_tags(
+        &self,
+        beacon_id: i64,
+        tags: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let normalized = normalize_topic_tags(tags, MAX_USER_TOPIC_TAGS);
+        let tags_json = serde_json::to_string(&normalized)?;
+        let affected = conn.execute(
+            "UPDATE beacons SET custom_tags_json = ?1 WHERE id = ?2",
+            params![tags_json, beacon_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        Ok(normalized)
+    }
+
+    /// 统计全库出现频次达到 `min_count` 的常用标签，供 AI 推演软词表参考。
+    pub fn list_frequent_topic_tags(
+        &self,
+        min_count: usize,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(b.custom_tags_json, a.topic_tags_json)
+             FROM beacons b
+             LEFT JOIN beacon_analyses a ON a.id = (
+                SELECT a2.id FROM beacon_analyses a2
+                WHERE a2.beacon_id = b.id
+                ORDER BY a2.version DESC
+                LIMIT 1
+             )
+             WHERE COALESCE(b.custom_tags_json, a.topic_tags_json) IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+        for row in rows {
+            let json = row?;
+            let Ok(tags) = serde_json::from_str::<Vec<String>>(&json) else {
+                continue;
+            };
+            let mut per_record_seen = HashSet::new();
+            for tag in normalize_topic_tags(tags, MAX_USER_TOPIC_TAGS) {
+                let key = tag.to_lowercase();
+                if !per_record_seen.insert(key.clone()) {
+                    continue;
+                }
+                counts
+                    .entry(key)
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert((tag, 1));
+            }
+        }
+        let mut ranked: Vec<(String, usize)> = counts
+            .into_values()
+            .filter(|(_, count)| *count >= min_count)
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+        Ok(ranked.into_iter().map(|(tag, _)| tag).collect())
+    }
+
     pub fn queue_reanalyze_with_hint(
         &self,
         beacon_id: i64,
@@ -738,7 +817,7 @@ impl Database {
                 b.context_source, b.context_text, b.image_path, b.source_app, b.source_title,
                 b.source_anchor, b.created_at, b.analyzed_at, b.reviewed_at,
                 a.restored_question, a.hook_sentence, a.core_insights_json,
-                a.modules_json, a.topic_tags_json, a.model_used
+                a.modules_json, COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
              FROM beacons b
              LEFT JOIN beacon_analyses a ON a.id = (
                 SELECT a2.id FROM beacon_analyses a2
@@ -766,7 +845,7 @@ impl Database {
                     b.context_source, b.context_text, b.image_path, b.source_app, b.source_title,
                     b.source_anchor, b.created_at, b.analyzed_at, b.reviewed_at,
                     a.restored_question, a.hook_sentence, a.core_insights_json,
-                    a.modules_json, a.topic_tags_json, a.model_used
+                    a.modules_json, COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
                  FROM beacons b
                  LEFT JOIN beacon_analyses a ON a.id = (
                     SELECT a2.id FROM beacon_analyses a2
@@ -819,7 +898,8 @@ impl Database {
                     b.id, b.uuid, b.raw_input, b.user_note, b.context_source, b.context_text,
                     b.image_path, b.source_app, b.source_title, b.source_anchor, b.created_at,
                     b.analyzed_at, b.reviewed_at, a.restored_question, a.hook_sentence,
-                    a.core_insights_json, a.modules_json, a.topic_tags_json, a.model_used
+                    a.core_insights_json, a.modules_json,
+                    COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
                  FROM beacons b
                  LEFT JOIN beacon_analyses a ON a.id = (
                     SELECT a2.id FROM beacon_analyses a2
@@ -1048,7 +1128,8 @@ fn query_cards_by_status(
             b.id, b.uuid, b.raw_input, b.user_note, b.context_source, b.context_text,
             b.image_path, b.source_app, b.source_title, b.source_anchor, b.created_at,
             b.analyzed_at, b.reviewed_at, a.restored_question, a.hook_sentence,
-            a.core_insights_json, a.modules_json, a.topic_tags_json, a.model_used
+            a.core_insights_json, a.modules_json,
+            COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
          FROM beacons b
          LEFT JOIN beacon_analyses a ON a.id = (
             SELECT a2.id FROM beacon_analyses a2
@@ -1524,5 +1605,92 @@ mod tests {
             .peek_next_ready_without_analysis(&[])
             .expect("peek none")
             .is_none());
+    }
+
+    #[test]
+    fn custom_tags_override_ai_tags_survive_reanalysis_and_undo_and_rank_frequent() {
+        let db = Database::open_in_memory("C:\\tmp\\qb".to_string()).expect("open db");
+        let ctx = CaptureSessionContext::default();
+
+        // 1. 纯本地无 AI 记录也可以手动添加标签
+        let local_id = db
+            .insert_beacon("散会确认接口超时", &ctx, "ready")
+            .expect("insert local");
+        let saved_local = db
+            .update_beacon_tags(
+                local_id,
+                &[
+                    " #职场 ".to_string(),
+                    "会议,".to_string(),
+                    "职场".to_string(),
+                ],
+            )
+            .expect("save local tags");
+        assert_eq!(saved_local, vec!["职场", "会议"]);
+        assert_eq!(
+            db.get_ready_card_by_id(local_id)
+                .expect("get local card")
+                .topic_tags,
+            vec!["职场", "会议"]
+        );
+
+        // 2. 带 AI 标签的记录被用户编辑后，覆盖 AI 标签并在补词重算后仍保留用户编辑结果
+        let ai_id = db
+            .insert_beacon("为什么非职权影响力更持久", &ctx, "queued")
+            .expect("insert ai");
+        let _ = db.claim_next_queued().expect("claim");
+        let first_analysis = AnalysisOutput {
+            restored_question: "为什么非职权影响力更持久".to_string(),
+            hook_sentence: "核心是可靠感。".to_string(),
+            core_insights: vec![],
+            modules: vec![],
+            topic_tags: vec!["职场魅力".to_string()],
+        };
+        db.mark_beacon_ready(ai_id, &first_analysis, "model-a", 50, None)
+            .expect("ready v1");
+        assert_eq!(
+            db.get_record_by_id(ai_id).expect("record v1").topic_tags,
+            vec!["职场魅力"]
+        );
+
+        db.update_beacon_tags(ai_id, &["职场".to_string(), "沟通".to_string()])
+            .expect("override tags");
+        assert_eq!(
+            db.get_record_by_id(ai_id)
+                .expect("record custom")
+                .topic_tags,
+            vec!["职场", "沟通"]
+        );
+
+        db.queue_reanalyze_with_hint(ai_id, "偏管理视角")
+            .expect("queue reanalyze");
+        let _ = db.claim_next_queued().expect("claim v2");
+        let second_analysis = AnalysisOutput {
+            restored_question: "为什么非职权影响力更持久".to_string(),
+            hook_sentence: "核心是降低不确定性。".to_string(),
+            core_insights: vec![],
+            modules: vec![],
+            topic_tags: vec!["领导力".to_string()],
+        };
+        db.mark_beacon_ready(ai_id, &second_analysis, "model-b", 60, Some("偏管理视角"))
+            .expect("ready v2");
+        assert_eq!(
+            db.get_record_by_id(ai_id)
+                .expect("record after reanalyze")
+                .topic_tags,
+            vec!["职场", "沟通"]
+        );
+
+        // 3. 高频标签软词表按频次排序且过滤单次标签
+        let frequent = db.list_frequent_topic_tags(2, 20).expect("frequent");
+        assert_eq!(frequent, vec!["职场"]);
+
+        // 4. 删除并撤销后，手工标签完整恢复
+        let _ = db.delete_beacon(local_id).expect("delete");
+        db.undo_delete_beacon(local_id).expect("undo");
+        assert_eq!(
+            db.get_record_by_id(local_id).expect("restored").topic_tags,
+            vec!["职场", "会议"]
+        );
     }
 }

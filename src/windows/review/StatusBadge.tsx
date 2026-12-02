@@ -36,12 +36,28 @@ export function StatusDot({ status, size = 5.5, colorOverride }: StatusDotProps)
 
 interface StatusBadgeProps {
   status: BeaconStatus;
-  variant: "compact" | "detail";
+  variant: "compact" | "detail" | "quiet";
 }
 
-/** 统一状态轻印章徽章：compact 用于左侧列表，detail 用于右侧详情顶部 */
+/** 统一状态徽章：compact 用于左侧列表，quiet 用于右侧详情标签行极轻无框态，detail 保留圆角印章态 */
 export function StatusBadge({ status, variant }: StatusBadgeProps) {
   const meta = STATUS_META[status] ?? STATUS_META.archived;
+
+  if (variant === "quiet") {
+    return (
+      <span
+        title={meta.hint}
+        className="inline-flex shrink-0 items-center gap-[5px] rounded-[6px] px-2 py-[2px] text-[11.5px] font-medium leading-[1.35]"
+        style={{
+          backgroundColor: meta.bg,
+          color: meta.color,
+        }}
+      >
+        <StatusDot status={status} size={5.5} />
+        <span>{meta.label}</span>
+      </span>
+    );
+  }
 
   if (variant === "compact") {
     return (
