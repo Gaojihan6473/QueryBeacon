@@ -1125,6 +1125,18 @@ export function CaptureWindow() {
     }
   };
 
+  const hasWindowMeta = Boolean(ctx.sourceApp.trim() || ctx.sourceTitle.trim());
+  const hasLocalSourceCapsule =
+    !selectionText &&
+    ctx.source !== "Stripped" &&
+    ctx.source !== "PrivacyBlocked" &&
+    (hasWindowMeta || Boolean(ctx.sourceAnchor));
+  const hasLeftCapsule =
+    Boolean(selectionText) ||
+    ctx.source === "Stripped" ||
+    ctx.source === "PrivacyBlocked" ||
+    hasLocalSourceCapsule;
+
   const renderSelectionOrSourceCapsule = () => {
     if (selectionText) {
       return (
@@ -1176,7 +1188,6 @@ export function CaptureWindow() {
       );
     }
     if (ctx.source === "Stripped") {
-      if (hasImage) return null;
       return (
         <span
           className="inline-flex h-[26px] min-w-0 items-center rounded-full px-2.5 text-[12px]"
@@ -1203,9 +1214,7 @@ export function CaptureWindow() {
         </span>
       );
     }
-    if (hasImage) return null;
-    const hasWindowMeta = Boolean(ctx.sourceApp.trim() || ctx.sourceTitle.trim());
-    if (!hasWindowMeta && !ctx.sourceAnchor) return null;
+    if (!hasLocalSourceCapsule) return null;
     return (
       <span
         className="inline-flex h-[26px] min-w-0 max-w-[200px] items-center gap-1.5 rounded-full px-2 text-[12px]"
@@ -1240,7 +1249,7 @@ export function CaptureWindow() {
 
   const renderImageCapsule = () => {
     if (hasImage) {
-      const compact = Boolean(selectionText);
+      const compact = hasLeftCapsule;
       const label = compact
         ? ctx.attachedImageCropped
           ? "局部"
@@ -1250,7 +1259,7 @@ export function CaptureWindow() {
           : "已附带画面";
       return (
         <span
-          className="inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full pr-2 pl-1.5 text-[12px] font-medium transition-colors duration-150"
+          className="qb-capture-image-pill inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full pr-2 pl-1.5 text-[12px] font-medium transition-colors duration-150"
           style={{
             backgroundColor: showImagePreview ? "var(--status-ready-bg)" : "var(--chip-bg)",
             border: showImagePreview
@@ -1307,6 +1316,28 @@ export function CaptureWindow() {
 
     if (!hasStagedImage || ctx.source === "PrivacyBlocked") {
       return null;
+    }
+
+    if (!hasLeftCapsule) {
+      return (
+        <button
+          type="button"
+          title="附带当前窗口画面 (Alt+S，也可 Ctrl+V 贴图)"
+          aria-label="附带当前画面"
+          disabled={submitting || imageBusy}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => void handleAttachScreenshot()}
+          className="qb-transition inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px] hover:opacity-90 disabled:opacity-45"
+          style={{
+            backgroundColor: "var(--chip-bg)",
+            border: "1px solid var(--chip-border)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <Camera size={13} className="shrink-0" />
+          <span>附带画面</span>
+        </button>
+      );
     }
 
     return (

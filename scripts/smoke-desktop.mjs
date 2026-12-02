@@ -198,11 +198,12 @@ async function run() {
     return s;
   };
 
-  const withNativeSelection = async (doubleAlt, check) => {
-    const readyPath = path.join(tmpDir, doubleAlt ? "alt-fixture.ready" : "edge-fixture.ready");
+  const withNativeCaptureFixture = async ({ name, doubleAlt = false, noSelection = false }, check) => {
+    const readyPath = path.join(tmpDir, `${name}-fixture.ready`);
     const fixture = spawn("powershell.exe", [
       "-NoProfile", "-STA", "-File", path.join(ROOT, "scripts", "smoke-l1-fixture.ps1"),
       "-ReadyPath", readyPath, ...(doubleAlt ? ["-DoubleAlt"] : []),
+      ...(noSelection ? ["-NoSelection"] : []),
     ], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
     let fixtureError = "";
     fixture.stderr.setEncoding("utf8");
@@ -329,7 +330,7 @@ async function run() {
       })()`),
       { timeoutMs: 5_000, label },
     );
-    await withNativeSelection(true, async () => {
+    await withNativeCaptureFixture({ name: "alt", doubleAlt: true }, async () => {
       await verifyNativeSelection("native selection via the right Alt hook");
       await capture.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'Escape', bubbles: true, cancelable: true,
@@ -339,7 +340,7 @@ async function run() {
       });
       await sleep(200);
     });
-    await withNativeSelection(false, async () => {
+    await withNativeCaptureFixture({ name: "edge" }, async () => {
       await edge.evalJson(`window.__TAURI_INTERNALS__.invoke("open_capture_from_edge")`);
       await verifyNativeSelection("native selection via the edge command");
     });
@@ -407,6 +408,78 @@ async function run() {
       { timeoutMs: 3_000, label: "screenshot button renders as an icon-only circle with Alt+S tooltip" },
     );
     await capture.screenshot("smoke_capture_screenshot_hint.png");
+
+    // 用无选区的原生窗口预缓画面，再通过原有相机按钮附带。
+    await capture.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    }))`);
+    await waitFor(async () => (
+      await capture.evalJson(`Boolean(document.querySelector('.qb-bubble-hidden'))`) &&
+      await edge.evalJson(`!document.querySelector('.qb-dock-yielded')`)
+    ), {
+      timeoutMs: 3_000, label: "capture closes before opening the screenshot fixture",
+    });
+    await withNativeCaptureFixture({ name: "screenshot", noSelection: true }, async () => {
+      await edge.evalJson(`window.__TAURI_INTERNALS__.invoke("open_capture_from_edge")`);
+      let sourceState;
+      const { left: originalSourceLeft } = await waitFor(
+        async () => {
+          sourceState = await capture.evalJson(`(() => {
+            const close = document.querySelector('.qb-bubble-open button[aria-label="移除本地来源"]');
+            const camera = document.querySelector('button[aria-label="附带当前画面"]');
+            return {
+              left: close?.parentElement.offsetLeft ?? null,
+              fixtureSource: close?.parentElement.textContent.includes("本地来源 · QueryBeacon") ?? false,
+              compactCamera: camera?.textContent.trim() === "",
+              selection: Boolean(document.querySelector('button[aria-controls="capture-selection-preview"]')),
+            };
+          })()`);
+          return sourceState.fixtureSource && sourceState.compactCamera ? sourceState : null;
+        },
+        { timeoutMs: 5_000, label: "native window without selection shows the source and camera buttons" },
+      ).catch((error) => {
+        throw new Error(`${error.message}. Last fixture state: ${JSON.stringify(sourceState)}`, { cause: error });
+      });
+      await capture.evalJson(`document.querySelector('button[aria-label="附带当前画面"]').click()`);
+      await waitFor(
+        () => capture.evalJson(`(() => {
+          const close = document.querySelector('button[aria-label="移除本地来源"]');
+          const image = document.querySelector('button[aria-controls="capture-image-preview"]');
+          if (!close || !image) return false;
+          return close.parentElement.textContent.includes("本地来源 · QueryBeacon") &&
+            close.parentElement.offsetLeft === ${originalSourceLeft} &&
+            image.textContent.trim() === "画面" &&
+            image.getBoundingClientRect().left > close.getBoundingClientRect().right;
+        })()`),
+        { timeoutMs: 3_000, label: "attaching image keeps local source visible in place without leftward jump" },
+      );
+      await capture.screenshot("smoke_capture_source_and_image.png");
+      await capture.evalJson(`document.querySelector('button[aria-label="移除附带画面"]').click()`);
+      await waitFor(
+        () => capture.evalJson(`Boolean(document.querySelector('button[aria-label="附带当前画面"]'))`),
+        { timeoutMs: 3_000, label: "removing the fixture image restores the camera button" },
+      );
+    });
+    await resizeCapture(captureCardHeight);
+    await showCaptureContext({
+      sourceApp: "",
+      sourceTitle: "",
+      sourceAnchor: null,
+      hasStagedScreenshot: true,
+      hasAttachedImage: false,
+    });
+    await waitFor(
+      () => capture.evalJson(`(() => {
+        const button = document.querySelector('button[aria-label="附带当前画面"]');
+        if (!button) return false;
+        const rect = button.getBoundingClientRect();
+        return button.textContent.trim() === "附带画面" && rect.width > 64 &&
+          Math.abs(rect.height - 26) <= 1 &&
+          Math.abs(innerHeight - ${captureCardHeight + captureWindowPadding}) <= 2;
+      })()`),
+      { timeoutMs: 3_000, label: "screenshot trigger expands to labeled pill when no text context exists" },
+    );
+    console.log("[smoke] Screenshot button and retained local source verified.");
 
     const emitCaptureEvent = (event, payload) => capture.evalJson(`window.__TAURI_INTERNALS__.invoke("plugin:event|emit_to", ${JSON.stringify({
       target: { kind: "AnyLabel", label: "beacon-capture" },

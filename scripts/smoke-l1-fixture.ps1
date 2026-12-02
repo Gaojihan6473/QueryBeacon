@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$ReadyPath,
-    [switch]$DoubleAlt
+    [switch]$DoubleAlt,
+    [switch]$NoSelection
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,7 +87,7 @@ $window.Add_ContentRendered({
     $handle = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
     [CaptureFixtureInput]::Activate($handle)
     [void]$editor.Focus()
-    $editor.SelectAll()
+    if (-not $NoSelection) { $editor.SelectAll() }
     if ([CaptureFixtureInput]::GetForegroundWindow() -ne $handle -or -not $editor.IsKeyboardFocused) {
         throw 'Native selection fixture did not receive foreground focus'
     }
