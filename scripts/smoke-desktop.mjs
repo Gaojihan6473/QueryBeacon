@@ -353,8 +353,10 @@ async function run() {
           open: Boolean(document.querySelector('.qb-bubble-open')),
           focused: document.hasFocus(),
           panelButton: Boolean(document.querySelector('button[aria-label="打开主面板"]')),
+          escapeButton: Boolean(document.querySelector('button[aria-label="直接问 AI"]')),
+          voiceButtonHidden: !document.querySelector('button[aria-label="语音输入"]'),
         })`);
-        return captureState.open && captureState.panelButton;
+        return captureState.open && captureState.panelButton && captureState.escapeButton;
       },
       { timeoutMs: 5_000, label: "capture bubble open with top-right panel icon" },
     ).catch((error) => {
@@ -395,19 +397,41 @@ async function run() {
     await waitFor(
       () => capture.evalJson(`(() => {
         const button = document.querySelector('button[aria-label="附带当前画面"]');
-        const [label, hint] = button?.querySelectorAll('span') ?? [];
-        if (label?.textContent !== '附带画面' || hint?.textContent !== 'Alt+S') return false;
-        const centerY = (element) => {
-          const { top, height } = element.getBoundingClientRect();
-          return top + height / 2;
-        };
-        return getComputedStyle(label).lineHeight === getComputedStyle(hint).lineHeight &&
-          Math.abs(centerY(label) - centerY(button)) < 0.5 &&
-          Math.abs(centerY(hint) - centerY(button)) <= 2;
+        if (!button) return false;
+        const rect = button.getBoundingClientRect();
+        return button.textContent.trim() === '' &&
+          button.getAttribute('title')?.includes('Alt+S') &&
+          Math.abs(rect.width - 26) <= 1 &&
+          Math.abs(rect.height - 26) <= 1;
       })()`),
-      { timeoutMs: 3_000, label: "Alt+S hint aligns with the screenshot button label" },
+      { timeoutMs: 3_000, label: "screenshot button renders as an icon-only circle with Alt+S tooltip" },
     );
     await capture.screenshot("smoke_capture_screenshot_hint.png");
+
+    const emitCaptureEvent = (event, payload) => capture.evalJson(`window.__TAURI_INTERNALS__.invoke("plugin:event|emit_to", ${JSON.stringify({
+      target: { kind: "AnyLabel", label: "beacon-capture" },
+      event,
+      payload,
+    })})`);
+    await showCaptureContext({
+      hasStagedScreenshot: true,
+      sourceTitle: "控制台-讯飞开放平台-语音听写流式版接口文档",
+    });
+    await emitCaptureEvent("beacon:voice-config-changed", true);
+    await emitCaptureEvent("beacon:voice-state", { sessionId: 999, state: "recording", message: null });
+    await waitFor(
+      () => capture.evalJson(`(() => {
+        const shot = document.querySelector('button[aria-label="附带当前画面"]');
+        const voice = document.querySelector('button[aria-label="停止语音输入"]');
+        if (!shot || !voice) return false;
+        return shot.textContent.trim() === '' &&
+          shot.getBoundingClientRect().right <= voice.getBoundingClientRect().left - 4;
+      })()`),
+      { timeoutMs: 3_000, label: "icon-only screenshot button does not overlap active voice pill" },
+    );
+    await capture.screenshot("smoke_capture_voice_recording_compact_shot.png");
+    await emitCaptureEvent("beacon:voice-state", { sessionId: 999, state: "idle", message: null });
+    await emitCaptureEvent("beacon:voice-config-changed", false);
 
     const selectionText = Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行选区测试文字`).join("\n");
     // Match the initial native dimensions for a capture with selected text.
@@ -713,6 +737,7 @@ async function run() {
     await clickButtonByText("设置");
     for (const [navLabel, heading] of [
       ["AI 模型配置", "AI 模型配置"],
+      ["语音输入", "语音输入"],
       ["捕获与提醒", "捕获与提醒节奏"],
       ["笔记与隐私", "笔记导出与隐私保护"],
       ["快捷键引导", "快捷键与操作引导"],

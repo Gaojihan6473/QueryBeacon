@@ -6,6 +6,7 @@ use crate::models::{
     AiGenerateMode, ApiKeyStatus, AppSettings, BeaconRecordItem, CaptureDragState,
     CaptureImagePreview, CaptureSessionContext, ContextSource, DiscardReason, EdgeStatePayload,
     EscapeResult, ExportResult, LlmTestResult, ReviewCardItem, ReviewTab, TelemetrySummary,
+    VoiceCredentialStatus,
 };
 use crate::os::context::screenshot::{self, CaptureScreenshotState};
 use crate::os::edge_probe::{self, CAPTURE_OPEN, EDGE_DRAGGING};
@@ -14,6 +15,7 @@ use crate::os::hotkey::CAPTURE_PAUSED;
 use crate::os::window_chrome;
 use crate::storage::sqlite::Database;
 use crate::storage::{attachments, credentials};
+use crate::voice::{xfyun, VoiceSessionManager};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -45,6 +47,7 @@ pub struct AppState {
     pub current_capture: Mutex<CaptureSessionContext>,
     pub capture_screenshot: Mutex<CaptureScreenshotState>,
     pub drag_state: Mutex<WindowDragState>,
+    pub voice: VoiceSessionManager,
 }
 
 pub(crate) fn sync_screenshot_meta(ctx: &mut CaptureSessionContext, shot: &CaptureScreenshotState) {
@@ -278,6 +281,7 @@ pub fn submit_beacon(
     raw_input: String,
     capture_duration_ms: u64,
 ) -> Result<(), String> {
+    state.voice.abort_session();
     let trimmed = raw_input.trim();
     let ctx = state
         .current_capture
@@ -362,6 +366,7 @@ pub fn escape_to_ai(
     raw_input: String,
     capture_duration_ms: u64,
 ) -> Result<EscapeResult, String> {
+    state.voice.abort_session();
     let ctx = state
         .current_capture
         .lock()
@@ -412,6 +417,7 @@ pub fn escape_to_ai(
 
 #[tauri::command]
 pub fn cancel_capture(app: AppHandle, state: State<'_, AppState>) {
+    state.voice.abort_session();
     if let Ok(mut shot) = state.capture_screenshot.lock() {
         shot.clear_all();
     }
@@ -426,6 +432,7 @@ pub fn finish_capture_hide(
     restore_focus: Option<bool>,
     keep_image_draft: Option<bool>,
 ) {
+    state.voice.abort_session();
     if let Ok(mut shot) = state.capture_screenshot.lock() {
         if keep_image_draft.unwrap_or(false) {
             shot.staged_window = None;
@@ -1161,7 +1168,11 @@ pub fn save_settings(
     CAPTURE_PAUSED.store(settings.capture_paused, Ordering::Release);
     state.queue_notify.notify_one();
     reveal_gate::evaluate_and_emit(&app, &state.db);
+    let voice_configured = credentials::get_voice_credential_status(&settings.voice_app_id)
+        .map(|s| s.configured)
+        .unwrap_or(false);
     let _ = app.emit("beacon:theme-changed", settings.theme);
+    let _ = app.emit("beacon:voice-config-changed", voice_configured);
     let _ = app.emit("beacon:data-changed", ());
     Ok(())
 }
@@ -1189,6 +1200,137 @@ pub fn delete_api_key(app: AppHandle, state: State<'_, AppState>) -> Result<ApiK
     state.queue_notify.notify_one();
     let _ = app.emit("beacon:data-changed", ());
     Ok(status)
+}
+
+#[tauri::command]
+pub fn get_voice_credential_status(
+    state: State<'_, AppState>,
+) -> Result<VoiceCredentialStatus, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    credentials::get_voice_credential_status(&settings.voice_app_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_voice_credentials(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    app_id: String,
+    api_key: Option<String>,
+    api_secret: Option<String>,
+) -> Result<VoiceCredentialStatus, String> {
+    let trimmed_app_id = app_id.trim().to_string();
+    let mut settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    settings.voice_app_id = trimmed_app_id.clone();
+    state
+        .db
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+
+    let status = credentials::save_voice_credentials(
+        &trimmed_app_id,
+        api_key.as_deref(),
+        api_secret.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = app.emit("beacon:voice-config-changed", status.configured);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn delete_voice_credentials(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<VoiceCredentialStatus, String> {
+    state.voice.abort_session();
+    if let Ok(mut settings) = state.db.get_settings() {
+        settings.voice_app_id.clear();
+        let _ = state.db.save_settings(&settings);
+    }
+    let status = credentials::delete_voice_credentials().map_err(|e| e.to_string())?;
+    let _ = app.emit("beacon:voice-config-changed", false);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn test_voice_connection(
+    app_id: String,
+    api_key_override: Option<String>,
+    api_secret_override: Option<String>,
+) -> Result<LlmTestResult, String> {
+    let trimmed_app_id = app_id.trim().to_string();
+    let (saved_key, saved_secret) =
+        credentials::load_voice_credentials().map_err(|e| format!("读取系统凭据库失败：{e}"))?;
+
+    let api_key = api_key_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(saved_key)
+        .unwrap_or_default();
+    let api_secret = api_secret_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(saved_secret)
+        .unwrap_or_default();
+
+    if trimmed_app_id.is_empty() || api_key.is_empty() || api_secret.is_empty() {
+        return Ok(LlmTestResult {
+            ok: false,
+            latency_ms: 0,
+            message: "请先填写 APPID、APIKey 与 APISecret".to_string(),
+        });
+    }
+
+    let creds = xfyun::XfyunCredentials {
+        app_id: trimmed_app_id,
+        api_key,
+        api_secret,
+    };
+
+    match xfyun::test_connection(&creds).await {
+        Ok(latency_ms) => Ok(LlmTestResult {
+            ok: true,
+            latency_ms,
+            message: format!("连接正常（{latency_ms} ms）"),
+        }),
+        Err(message) => Ok(LlmTestResult {
+            ok: false,
+            latency_ms: 0,
+            message,
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn start_voice_input(app: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let app_id = settings.voice_app_id.trim().to_string();
+    let (api_key, api_secret) =
+        credentials::load_voice_credentials().map_err(|e| format!("读取语音密钥失败：{e}"))?;
+
+    let (Some(api_key), Some(api_secret)) = (api_key, api_secret) else {
+        return Err("请先在设置中配置语音密钥".to_string());
+    };
+    if app_id.is_empty() {
+        return Err("请先在设置中配置语音 APPID".to_string());
+    }
+
+    state.voice.start_session(
+        app,
+        xfyun::XfyunCredentials {
+            app_id,
+            api_key,
+            api_secret,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn stop_voice_input(state: State<'_, AppState>, abort: Option<bool>) {
+    if abort.unwrap_or(false) {
+        state.voice.abort_session();
+    } else {
+        state.voice.stop_session();
+    }
 }
 
 #[tauri::command]

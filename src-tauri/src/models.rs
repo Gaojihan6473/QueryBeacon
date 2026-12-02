@@ -288,6 +288,8 @@ pub struct AppSettings {
     pub edge_hidden: bool,
     #[serde(default = "default_edge_anchor_y_ratio")]
     pub edge_anchor_y_ratio: f64,
+    #[serde(default)]
+    pub voice_app_id: String,
 }
 
 impl AppSettings {
@@ -340,6 +342,7 @@ impl AppSettings {
             capture_paused: false,
             edge_hidden: false,
             edge_anchor_y_ratio: default_edge_anchor_y_ratio(),
+            voice_app_id: String::new(),
         }
     }
 }
@@ -355,6 +358,32 @@ pub struct CaptureDragState {
 pub struct ApiKeyStatus {
     pub configured: bool,
     pub masked_tail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCredentialStatus {
+    pub configured: bool,
+    pub api_key_configured: bool,
+    pub api_key_masked_tail: Option<String>,
+    pub api_secret_configured: bool,
+    pub api_secret_masked_tail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceStatePayload {
+    pub session_id: u64,
+    pub state: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTranscriptPayload {
+    pub session_id: u64,
+    pub committed_text: String,
+    pub partial_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +430,7 @@ pub enum ReviewTab {
     Records,
     Telemetry,
     Settings,
+    SettingsVoice,
 }
 
 impl ReviewTab {
@@ -410,6 +440,7 @@ impl ReviewTab {
             Self::Records => "records",
             Self::Telemetry => "telemetry",
             Self::Settings => "settings",
+            Self::SettingsVoice => "settings_voice",
         }
     }
 }

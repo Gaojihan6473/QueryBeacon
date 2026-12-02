@@ -417,6 +417,64 @@ body,
   transform: translateX(0);
 }
 
+.qb-voice-wave-bar {
+  width: 2px;
+  height: 11px;
+  border-radius: 999px;
+  background-color: var(--accent-beacon);
+  transform-origin: center;
+}
+
+.qb-voice-wave-bar:nth-child(2) {
+  height: 13px;
+}
+
+.qb-voice-wave-bar:nth-child(3) {
+  height: 9px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .qb-voice-wave-bar {
+    animation: qbVoiceWave 0.85s ease-in-out infinite;
+  }
+
+  .qb-voice-wave-bar:nth-child(2) {
+    animation-delay: 0.18s;
+  }
+
+  .qb-voice-wave-bar:nth-child(3) {
+    animation-delay: 0.36s;
+  }
+
+  .qb-anchor-recording {
+    animation: qbAnchorRecording 1.5s ease-in-out infinite;
+  }
+}
+
+@keyframes qbVoiceWave {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes qbAnchorRecording {
+  0%,
+  100% {
+    opacity: 0.65;
+    box-shadow: 0 0 6px var(--accent-beacon-glow);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 14px var(--accent-beacon-glow);
+  }
+}
+
 .qb-capture-selection {
   display: grid;
   grid-template-rows: 0fr;

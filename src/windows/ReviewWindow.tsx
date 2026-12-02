@@ -18,6 +18,7 @@ import type {
   ReviewTab,
   TelemetrySummary,
   ThemeMode,
+  VoiceCredentialStatus,
 } from "../shared/types";
 import { getEscapeTargetName, isLocalLlmUrl, STATUS_META } from "./review/helpers";
 import { RecordsTabView } from "./review/RecordsTabView";
@@ -41,6 +42,7 @@ function getInitialRouteFromUrl(): { tab: ActiveTab; settingsSection: SettingsSe
   const raw = params.get("tab");
   if (raw === "records") return { tab: "records", settingsSection: "ai" };
   if (raw === "settings") return { tab: "settings", settingsSection: "ai" };
+  if (raw === "settings_voice") return { tab: "settings", settingsSection: "voice" };
   if (raw === "telemetry") return { tab: "settings", settingsSection: "stats" };
   return { tab: "review", settingsSection: "ai" };
 }
@@ -131,6 +133,13 @@ export function ReviewWindow() {
     configured: false,
     maskedTail: null,
   });
+  const [voiceCredentialStatus, setVoiceCredentialStatus] = useState<VoiceCredentialStatus>({
+    configured: false,
+    apiKeyConfigured: false,
+    apiKeyMaskedTail: null,
+    apiSecretConfigured: false,
+    apiSecretMaskedTail: null,
+  });
   const [themeMode, setThemeMode] = useState<ThemeMode>("system");
 
   const toastTimerRef = useRef<number | null>(null);
@@ -193,10 +202,15 @@ export function ReviewWindow() {
 
   const loadSettings = useCallback(async () => {
     try {
-      const [cfg, keyStatus] = await Promise.all([ipc.getSettings(), ipc.getApiKeyStatus()]);
+      const [cfg, keyStatus, voiceStatus] = await Promise.all([
+        ipc.getSettings(),
+        ipc.getApiKeyStatus(),
+        ipc.getVoiceCredentialStatus(),
+      ]);
       setSettings(cfg);
       setThemeMode(cfg.theme);
       setApiKeyStatus(keyStatus);
+      setVoiceCredentialStatus(voiceStatus);
     } catch (err) {
       showToast(`读取设置失败：${String(err)}`);
     }
@@ -215,6 +229,9 @@ export function ReviewWindow() {
       ipc.onReviewSwitchTab((nextTab: ReviewTab) => {
         if (nextTab === "telemetry") {
           setSettingsSection("stats");
+          setTab("settings");
+        } else if (nextTab === "settings_voice") {
+          setSettingsSection("voice");
           setTab("settings");
         } else {
           setTab(nextTab);
@@ -582,18 +599,33 @@ export function ReviewWindow() {
     }
   };
 
-  const handleSaveAllSettings = async (nextSettings: AppSettings, newApiKey: string) => {
+  const handleSaveAllSettings = async (
+    nextSettings: AppSettings,
+    newApiKey: string,
+    voiceSecrets: { apiKey: string; apiSecret: string },
+  ) => {
     try {
       const payload: AppSettings = { ...nextSettings, theme: themeMode };
       await ipc.saveSettings(payload);
       setSettings(payload);
+      let savedSecret = false;
       if (newApiKey) {
         const status = await ipc.saveApiKey(newApiKey);
         setApiKeyStatus(status);
-        showToast("设置与 API Key 已保存并加密托管");
-      } else {
-        showToast("设置已保存");
+        savedSecret = true;
       }
+      if (voiceSecrets.apiKey || voiceSecrets.apiSecret || payload.voiceAppId !== settings?.voiceAppId) {
+        const vStatus = await ipc.saveVoiceCredentials(
+          payload.voiceAppId,
+          voiceSecrets.apiKey || undefined,
+          voiceSecrets.apiSecret || undefined,
+        );
+        setVoiceCredentialStatus(vStatus);
+        if (voiceSecrets.apiKey || voiceSecrets.apiSecret) {
+          savedSecret = true;
+        }
+      }
+      showToast(savedSecret ? "设置与密钥已保存并加密托管" : "设置已保存");
     } catch (err) {
       showToast(`保存失败：${String(err)}`);
     }
@@ -603,6 +635,13 @@ export function ReviewWindow() {
     const status = await ipc.deleteApiKey();
     setApiKeyStatus(status);
     showToast("已清除本地凭据库中的 API Key");
+  };
+
+  const handleDeleteVoiceCredentials = async () => {
+    const status = await ipc.deleteVoiceCredentials();
+    setVoiceCredentialStatus(status);
+    setSettings((prev) => (prev ? { ...prev, voiceAppId: "" } : prev));
+    showToast("已清除本地凭据库中的语音密钥");
   };
 
   const handleRetryFailed = async () => {
@@ -914,11 +953,16 @@ export function ReviewWindow() {
             initialSection={settingsSection}
             settings={settings}
             apiKeyStatus={apiKeyStatus}
+            voiceCredentialStatus={voiceCredentialStatus}
             telemetry={telemetry}
             onSaveAll={handleSaveAllSettings}
             onDeleteApiKey={handleDeleteApiKey}
+            onDeleteVoiceCredentials={handleDeleteVoiceCredentials}
             onTestConnection={(baseUrl, model, keyOverride) =>
               ipc.testLlmConnection(baseUrl, model, keyOverride)
+            }
+            onTestVoiceConnection={(appId, keyOverride, secretOverride) =>
+              ipc.testVoiceConnection(appId, keyOverride, secretOverride)
             }
             onOpenExportDir={handleOpenExportDir}
             onTriggerCaptureTest={() => ipc.triggerCaptureTest()}

@@ -144,6 +144,7 @@ export interface AppSettings {
   capturePaused: boolean;
   edgeHidden: boolean;
   edgeAnchorYRatio: number;
+  voiceAppId: string;
 }
 
 export interface CaptureDragState {
@@ -153,6 +154,28 @@ export interface CaptureDragState {
 export interface ApiKeyStatus {
   configured: boolean;
   maskedTail: string | null;
+}
+
+export interface VoiceCredentialStatus {
+  configured: boolean;
+  apiKeyConfigured: boolean;
+  apiKeyMaskedTail: string | null;
+  apiSecretConfigured: boolean;
+  apiSecretMaskedTail: string | null;
+}
+
+export type VoiceSessionState = "idle" | "connecting" | "recording" | "error";
+
+export interface VoiceStatePayload {
+  sessionId: number;
+  state: VoiceSessionState;
+  message: string | null;
+}
+
+export interface VoiceTranscriptPayload {
+  sessionId: number;
+  committedText: string;
+  partialText: string;
 }
 
 export interface TelemetrySummary {
@@ -175,7 +198,7 @@ export interface TelemetrySummary {
 }
 
 export type DiscardReason = "low_value" | "context_drift";
-export type ReviewTab = "review" | "records" | "telemetry" | "settings";
+export type ReviewTab = "review" | "records" | "telemetry" | "settings" | "settings_voice";
 
 export interface EscapeResult {
   usedUrlParam: boolean;

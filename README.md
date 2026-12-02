@@ -4,7 +4,7 @@
 
 ## 下载与安装
 
-支持 Windows 10（19041 或更新版本）和 Windows 11 的 x64 电脑。从发布页的 **Assets** 下载 `QueryBeacon_0.2.0_x64-setup.exe` 并运行。首次安装时，如果电脑缺少 WebView2，安装程序会尝试联网下载。[下载 v0.2.0 Windows 试用版](https://github.com/Gaojihan6473/QueryBeacon/releases/tag/v0.2.0)
+支持 Windows 10（19041 或更新版本）和 Windows 11 的 x64 电脑。从发布页的 **Assets** 下载 `QueryBeacon_0.2.1_x64-setup.exe` 并运行。首次安装时，如果电脑缺少 WebView2，安装程序会尝试联网下载。[下载 v0.2.1 Windows 试用版](https://github.com/Gaojihan6473/QueryBeacon/releases/tag/v0.2.1)
 
 带中文字幕和旁白的演示视频可在首轮试用版的 **Assets** 中找到。[查看 v0.1.0 演示视频](https://github.com/Gaojihan6473/QueryBeacon/releases/tag/v0.1.0)
 
@@ -17,6 +17,7 @@
 ## 配置 AI 和笔记目录
 
 - 打开 **设置 → AI 模型配置**，选择服务商，填入自己的 API Key，点击 **测试连接**，再点 **保存修改**。可直接在本地记录和批阅，也可配置 AI 自动整理或按需手动生成线索。
+- 在 **设置 → 语音输入** 填入讯飞实时语音转写大模型的 APPID、APIKey 和 APISecret。保存后，在捕获窗按 `Alt+V` 或点麦克风开始或停止转写，单次最长 60 秒。录音时，音频实时发送给讯飞进行转写。
 - 在 **设置 → 笔记与隐私** 查看或更改 Markdown 导出目录。
 - 记录保存在本机，API Key 由 Windows 凭据管理器保管。AI 根据你的原话、保留的选区和你主动补充的说明整理记录。应用名、窗口标题和来源链接用于本地回看。
 

@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Keyboard,
   Loader2,
+  Mic,
   Plus,
   RefreshCw,
   Shield,
@@ -25,6 +26,7 @@ import type {
   LlmTestResult,
   RevealMode,
   TelemetrySummary,
+  VoiceCredentialStatus,
 } from "../../shared/types";
 import {
   ESCAPE_TARGET_PRESETS,
@@ -36,7 +38,7 @@ import {
 } from "./helpers";
 import type { LlmModelAccess } from "./helpers";
 
-export type SettingsSection = "ai" | "capture" | "export" | "shortcuts" | "stats";
+export type SettingsSection = "ai" | "voice" | "capture" | "export" | "shortcuts" | "stats";
 
 const REVEAL_MODES: { value: RevealMode; label: string }[] = [
   { value: "fixedWindow", label: "固定时段" },
@@ -62,13 +64,24 @@ interface SettingsTabViewProps {
   initialSection?: SettingsSection;
   settings: AppSettings | null;
   apiKeyStatus: ApiKeyStatus;
+  voiceCredentialStatus: VoiceCredentialStatus;
   telemetry: TelemetrySummary | null;
-  onSaveAll: (nextSettings: AppSettings, newApiKey: string) => Promise<void>;
+  onSaveAll: (
+    nextSettings: AppSettings,
+    newApiKey: string,
+    voiceSecrets: { apiKey: string; apiSecret: string },
+  ) => Promise<void>;
   onDeleteApiKey: () => Promise<void>;
+  onDeleteVoiceCredentials: () => Promise<void>;
   onTestConnection: (
     baseUrl: string,
     model: string,
     apiKeyOverride?: string,
+  ) => Promise<LlmTestResult>;
+  onTestVoiceConnection: (
+    appId: string,
+    apiKeyOverride?: string,
+    apiSecretOverride?: string,
   ) => Promise<LlmTestResult>;
   onOpenExportDir: () => Promise<void>;
   onTriggerCaptureTest: () => Promise<void>;
@@ -79,10 +92,13 @@ export function SettingsTabView({
   initialSection = "ai",
   settings,
   apiKeyStatus,
+  voiceCredentialStatus,
   telemetry,
   onSaveAll,
   onDeleteApiKey,
+  onDeleteVoiceCredentials,
   onTestConnection,
+  onTestVoiceConnection,
   onOpenExportDir,
   onTriggerCaptureTest,
   onRetryFailed,
@@ -91,11 +107,15 @@ export function SettingsTabView({
   const [draft, setDraft] = useState<AppSettings | null>(settings);
   const [presetChoice, setPresetChoice] = useState<{ companyId: string; modelId: string } | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const [voiceApiKeyInput, setVoiceApiKeyInput] = useState("");
+  const [voiceApiSecretInput, setVoiceApiSecretInput] = useState("");
   const [blacklistAppsText, setBlacklistAppsText] = useState("");
   const [blacklistTitlesText, setBlacklistTitlesText] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
+  const [testingVoice, setTestingVoice] = useState(false);
+  const [voiceTestResult, setVoiceTestResult] = useState<LlmTestResult | null>(null);
   const [showAdvancedMetrics, setShowAdvancedMetrics] = useState(false);
   const [customEscapeOpen, setCustomEscapeOpen] = useState(false);
 
@@ -151,6 +171,7 @@ export function SettingsTabView({
         ...draft,
         llmBaseUrl: draft.llmBaseUrl.trim(),
         llmModel: draft.llmModel.trim(),
+        voiceAppId: (draft.voiceAppId ?? "").trim(),
         exportDir: draft.exportDir.trim(),
         escapeTargetUrl: draft.escapeTargetUrl.trim(),
         privacyBlacklistApps: blacklistAppsText
@@ -162,8 +183,13 @@ export function SettingsTabView({
           .map((s) => s.trim())
           .filter(Boolean),
       };
-      await onSaveAll(next, apiKeyInput.trim());
+      await onSaveAll(next, apiKeyInput.trim(), {
+        apiKey: voiceApiKeyInput.trim(),
+        apiSecret: voiceApiSecretInput.trim(),
+      });
       setApiKeyInput("");
+      setVoiceApiKeyInput("");
+      setVoiceApiSecretInput("");
     } finally {
       setSaving(false);
     }
@@ -186,8 +212,26 @@ export function SettingsTabView({
     }
   };
 
+  const handleTestVoice = async () => {
+    setTestingVoice(true);
+    setVoiceTestResult(null);
+    try {
+      const res = await onTestVoiceConnection(
+        draft.voiceAppId ?? "",
+        voiceApiKeyInput.trim() || undefined,
+        voiceApiSecretInput.trim() || undefined,
+      );
+      setVoiceTestResult(res);
+    } catch (err) {
+      setVoiceTestResult({ ok: false, latencyMs: 0, message: `测试异常：${String(err)}` });
+    } finally {
+      setTestingVoice(false);
+    }
+  };
+
   const navItems: { key: SettingsSection; label: string; desc: string; icon: typeof Cpu }[] = [
     { key: "ai", label: "AI 模型配置", desc: "接口与密钥", icon: Cpu },
+    { key: "voice", label: "语音输入", desc: "实时语音转写", icon: Mic },
     { key: "capture", label: "捕获与提醒", desc: "入口与提醒方式", icon: Bell },
     { key: "export", label: "笔记与隐私", desc: "导出与黑名单", icon: Shield },
     { key: "shortcuts", label: "快捷键引导", desc: "记录想法与查看待批阅", icon: Keyboard },
@@ -516,6 +560,148 @@ export function SettingsTabView({
                         </option>
                       ))}
                     </select>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {section === "voice" && (
+            <div className="flex max-w-[460px] flex-col gap-5">
+              <div>
+                <h2 className="m-0 text-[16px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                  语音输入
+                </h2>
+                <p className="mt-1 mb-0 text-[12px] leading-[1.6]" style={{ color: "var(--text-secondary)" }}>
+                  填入科大讯飞实时语音转写密钥后，可在输入框内按 <code className="qb-mono">Alt+V</code> 或点击麦克风实时口述上屏。密钥仅加密存于本机。
+                </p>
+              </div>
+
+              {voiceCredentialStatus.configured && (
+                <div
+                  className="flex items-center justify-between rounded-[10px] px-3.5 py-2.5 text-[12px]"
+                  style={{
+                    backgroundColor: "rgba(47, 111, 94, 0.10)",
+                    color: "var(--accent-save)",
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <CheckCircle2 size={14} />
+                    <span>
+                      已就绪 · 密钥已加密托管（尾号 {voiceCredentialStatus.apiKeyMaskedTail ?? "****"}）
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceApiKeyInput("");
+                      setVoiceApiSecretInput("");
+                      setVoiceTestResult(null);
+                      setDraft({ ...draft, voiceAppId: "" });
+                      void onDeleteVoiceCredentials();
+                    }}
+                    className="qb-transition cursor-pointer rounded-[6px] border-0 bg-transparent px-2 py-0.5 text-[12px] underline hover:opacity-80"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    清除
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-3.5">
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-[12px] font-medium" style={{ color: "var(--text-primary)" }}>
+                    APPID
+                  </span>
+                  <input
+                    type="text"
+                    value={draft.voiceAppId ?? ""}
+                    onChange={(e) => {
+                      setDraft({ ...draft, voiceAppId: e.target.value });
+                      setVoiceTestResult(null);
+                    }}
+                    placeholder="输入 APPID"
+                    className="qb-mono rounded-[8px] px-3 py-2 text-[13px] outline-none select-text"
+                    style={inputStyle}
+                  />
+                </label>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[12px] font-medium" style={{ color: "var(--text-primary)" }}>
+                      APIKey
+                    </span>
+                    <input
+                      type="password"
+                      value={voiceApiKeyInput}
+                      onChange={(e) => {
+                        setVoiceApiKeyInput(e.target.value);
+                        setVoiceTestResult(null);
+                      }}
+                      placeholder={
+                        voiceCredentialStatus.apiKeyConfigured
+                          ? `已配置（${voiceCredentialStatus.apiKeyMaskedTail ?? "****"}），留空不变`
+                          : "粘贴 APIKey"
+                      }
+                      className="rounded-[8px] px-3 py-2 text-[13px] outline-none select-text"
+                      style={inputStyle}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[12px] font-medium" style={{ color: "var(--text-primary)" }}>
+                      APISecret
+                    </span>
+                    <input
+                      type="password"
+                      value={voiceApiSecretInput}
+                      onChange={(e) => {
+                        setVoiceApiSecretInput(e.target.value);
+                        setVoiceTestResult(null);
+                      }}
+                      placeholder={
+                        voiceCredentialStatus.apiSecretConfigured
+                          ? `已配置（${voiceCredentialStatus.apiSecretMaskedTail ?? "****"}），留空不变`
+                          : "粘贴 APISecret"
+                      }
+                      className="rounded-[8px] px-3 py-2 text-[13px] outline-none select-text"
+                      style={inputStyle}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={testingVoice}
+                    onClick={() => void handleTestVoice()}
+                    className="qb-transition inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border-0 px-3.5 py-1.5 text-[12px] font-medium"
+                    style={{
+                      backgroundColor: "var(--bg-subtle)",
+                      color: "var(--text-primary)",
+                      border: "1px solid var(--border-float)",
+                    }}
+                  >
+                    {testingVoice ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
+                    <span>{testingVoice ? "检测中..." : "测试连接"}</span>
+                  </button>
+                  <span className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                    验证密钥可用性，不消耗语音时长
+                  </span>
+                </div>
+
+                {voiceTestResult && (
+                  <div
+                    className="rounded-[8px] px-3.5 py-2 text-[12px] leading-[1.5]"
+                    style={{
+                      backgroundColor: voiceTestResult.ok
+                        ? "rgba(47, 111, 94, 0.12)"
+                        : "rgba(234, 88, 12, 0.12)",
+                      color: voiceTestResult.ok ? "var(--accent-save)" : "var(--accent-challenge)",
+                    }}
+                  >
+                    {voiceTestResult.message}
                   </div>
                 )}
               </div>
@@ -925,6 +1111,11 @@ export function SettingsTabView({
                     keys: ["Alt + X"],
                     label: "移除附带的来源和选中文字",
                     note: "记录与当前屏幕无关的灵感或杂念时，一键脱钩为纯文字记录。",
+                  },
+                  {
+                    keys: ["Alt + V"],
+                    label: "开始或停止语音输入",
+                    note: "在「设置 → 语音输入」配置讯飞密钥后可用，实时口述上屏。",
                   },
                   {
                     keys: ["? / ! / ~"],

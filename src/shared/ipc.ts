@@ -16,6 +16,9 @@ import type {
   ReviewCardItem,
   ReviewTab,
   TelemetrySummary,
+  VoiceCredentialStatus,
+  VoiceStatePayload,
+  VoiceTranscriptPayload,
 } from "./types";
 
 export const ipc = {
@@ -171,6 +174,39 @@ export const ipc = {
   deleteApiKey: (): Promise<ApiKeyStatus> =>
     invoke<ApiKeyStatus>("delete_api_key"),
 
+  getVoiceCredentialStatus: (): Promise<VoiceCredentialStatus> =>
+    invoke<VoiceCredentialStatus>("get_voice_credential_status"),
+
+  saveVoiceCredentials: (
+    appId: string,
+    apiKey?: string,
+    apiSecret?: string,
+  ): Promise<VoiceCredentialStatus> =>
+    invoke<VoiceCredentialStatus>("save_voice_credentials", {
+      appId,
+      apiKey: apiKey ?? null,
+      apiSecret: apiSecret ?? null,
+    }),
+
+  deleteVoiceCredentials: (): Promise<VoiceCredentialStatus> =>
+    invoke<VoiceCredentialStatus>("delete_voice_credentials"),
+
+  testVoiceConnection: (
+    appId: string,
+    apiKeyOverride?: string,
+    apiSecretOverride?: string,
+  ): Promise<LlmTestResult> =>
+    invoke<LlmTestResult>("test_voice_connection", {
+      appId,
+      apiKeyOverride: apiKeyOverride ?? null,
+      apiSecretOverride: apiSecretOverride ?? null,
+    }),
+
+  startVoiceInput: (): Promise<number> => invoke<number>("start_voice_input"),
+
+  stopVoiceInput: (abort = false): Promise<void> =>
+    invoke<void>("stop_voice_input", { abort }),
+
   splashReady: (): Promise<void> => invoke<void>("splash_ready"),
 
   finishSplash: (): Promise<void> => invoke<void>("finish_splash"),
@@ -202,4 +238,15 @@ export const ipc = {
 
   onThemeChanged: (handler: (theme: AppSettings["theme"]) => void): Promise<UnlistenFn> =>
     listen<AppSettings["theme"]>("beacon:theme-changed", (e) => handler(e.payload)),
+
+  onVoiceState: (handler: (state: VoiceStatePayload) => void): Promise<UnlistenFn> =>
+    listen<VoiceStatePayload>("beacon:voice-state", (e) => handler(e.payload)),
+
+  onVoiceTranscript: (
+    handler: (payload: VoiceTranscriptPayload) => void,
+  ): Promise<UnlistenFn> =>
+    listen<VoiceTranscriptPayload>("beacon:voice-transcript", (e) => handler(e.payload)),
+
+  onVoiceConfigChanged: (handler: (configured: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>("beacon:voice-config-changed", (e) => handler(e.payload)),
 };

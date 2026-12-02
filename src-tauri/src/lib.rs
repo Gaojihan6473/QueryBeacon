@@ -5,6 +5,7 @@ mod llm;
 mod models;
 mod os;
 mod storage;
+mod voice;
 
 use crate::commands::{AppState, WindowDragState};
 use crate::engine::{queue, reveal_gate};
@@ -360,6 +361,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "quit" => {
+                app.state::<AppState>().voice.abort_session();
                 app.exit(0);
             }
             _ => {}
@@ -575,6 +577,7 @@ fn prepare_app_state(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
         current_capture: Mutex::new(CaptureSessionContext::default()),
         capture_screenshot: Mutex::new(CaptureScreenshotState::default()),
         drag_state: Mutex::new(WindowDragState::default()),
+        voice: voice::VoiceSessionManager::default(),
     });
     Ok(())
 }
@@ -721,6 +724,12 @@ pub fn run() {
             commands::get_api_key_status,
             commands::save_api_key,
             commands::delete_api_key,
+            commands::get_voice_credential_status,
+            commands::save_voice_credentials,
+            commands::delete_voice_credentials,
+            commands::test_voice_connection,
+            commands::start_voice_input,
+            commands::stop_voice_input,
             commands::splash_ready,
             commands::finish_splash,
         ])

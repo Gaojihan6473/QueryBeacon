@@ -1,6 +1,6 @@
 [package]
 name = "querybeacon"
-version = "0.2.0"
+version = "0.2.1"
 description = "认知信标 (QueryBeacon) - 发散型疑问捕获与异步消化工具"
 authors = ["QueryBeacon"]
 edition = "2021"
@@ -28,6 +28,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 urlencoding = "2"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+cpal = "0.15"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+hmac = "0.12"
+sha1 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

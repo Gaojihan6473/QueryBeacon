@@ -1,4 +1,15 @@
-import { ArrowUp, Camera, ChevronDown, Crop, LayoutGrid, Lock, RotateCcw, X } from "lucide-react";
+import {
+  ArrowUp,
+  Camera,
+  ChevronDown,
+  Crop,
+  LayoutGrid,
+  Loader2,
+  Lock,
+  Mic,
+  RotateCcw,
+  X,
+} from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -10,7 +21,12 @@ import {
 } from "react";
 import { ipc } from "../shared/ipc";
 import { applyTheme, subscribeSystemTheme } from "../shared/theme";
-import type { CaptureSessionContext, EdgeVisualState, ThemeMode } from "../shared/types";
+import type {
+  CaptureSessionContext,
+  EdgeVisualState,
+  ThemeMode,
+  VoiceSessionState,
+} from "../shared/types";
 
 const EMPTY_CTX: CaptureSessionContext = {
   source: "None",
@@ -54,6 +70,12 @@ const DRAFT_EXPIRE_MS = 3 * 60 * 1000;
 function formatBytesKb(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "";
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function formatVoiceClock(totalSec: number): string {
+  const m = Math.floor(totalSec / 60);
+  const s = String(totalSec % 60).padStart(2, "0");
+  return `${m}:${s}`;
 }
 
 function truncateTitle(title: string, maxLen = 18): string {
@@ -102,6 +124,11 @@ export function CaptureWindow() {
   const [dragging, setDragging] = useState(false);
   const [edgeVisualState, setEdgeVisualState] = useState<EdgeVisualState>("idle");
   const [readyCount, setReadyCount] = useState(0);
+  const [voiceConfigured, setVoiceConfigured] = useState(false);
+  const [voiceState, setVoiceState] = useState<VoiceSessionState>("idle");
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
+  const isVoiceActive = voiceState === "connecting" || voiceState === "recording";
   const selectionText = ctx.source === "L1Selection" ? ctx.contextText?.trim() : undefined;
   const hasImage = Boolean(ctx.hasAttachedImage);
   const hasStagedImage = Boolean(ctx.hasStagedScreenshot);
@@ -112,6 +139,9 @@ export function CaptureWindow() {
   const reservedSelectionHeightRef = useRef(0);
   const showImagePreviewRef = useRef(false);
   const croppingImageRef = useRef(false);
+  const voiceActiveRef = useRef(false);
+  const voiceSessionIdRef = useRef<number | null>(null);
+  const voiceAnchorRef = useRef<{ prefix: string; suffix: string } | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const textRef = useRef("");
   const hasImageRef = useRef(false);
@@ -131,6 +161,7 @@ export function CaptureWindow() {
   hasImageRef.current = hasImage;
   showImagePreviewRef.current = showImagePreview;
   croppingImageRef.current = croppingImage;
+  voiceActiveRef.current = isVoiceActive;
 
   // 拖动指针追踪状态
   const dragPointerRef = useRef(false);
@@ -152,6 +183,18 @@ export function CaptureWindow() {
     applyTheme(themeMode);
     return subscribeSystemTheme(themeMode, () => {});
   }, [themeMode]);
+
+  useEffect(() => {
+    if (voiceState !== "recording") {
+      setVoiceElapsedSec(0);
+      return;
+    }
+    setVoiceElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setVoiceElapsedSec((sec) => sec + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [voiceState]);
 
   const clearPendingTimers = useCallback(() => {
     if (closingTimerRef.current !== null) {
@@ -269,6 +312,13 @@ export function CaptureWindow() {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
       }
+      if (voiceActiveRef.current) {
+        voiceSessionIdRef.current = null;
+        voiceAnchorRef.current = null;
+        setVoiceState("idle");
+        void ipc.stopVoiceInput(true);
+      }
+      setVoiceError(null);
       if (preserveDraft) {
         if (textRef.current.trim().length > 0) {
           draftRef.current = { text: textRef.current, savedAt: Date.now() };
@@ -325,6 +375,9 @@ export function CaptureWindow() {
         setReadyCount(s.readyCount);
       }
     });
+    void ipc.getVoiceCredentialStatus().then((status) => {
+      if (active) setVoiceConfigured(status.configured);
+    });
 
     const unlistenPromises = [
       ipc.onCaptureOpened(({ context: nextCtx, selectionPreviewSpace }) => {
@@ -334,6 +387,13 @@ export function CaptureWindow() {
           draftRef.current = { text: textRef.current, savedAt: Date.now() };
         }
         clearPendingTimers();
+        if (voiceActiveRef.current) {
+          voiceSessionIdRef.current = null;
+          voiceAnchorRef.current = null;
+          setVoiceState("idle");
+          void ipc.stopVoiceInput(true);
+        }
+        setVoiceError(null);
         cropSpaceHeldRef.current = false;
         openedAtRef.current = performance.now();
         suppressBlurRef.current = false;
@@ -382,6 +442,9 @@ export function CaptureWindow() {
             setReadyCount(s.readyCount);
           }
         });
+        void ipc.getVoiceCredentialStatus().then((status) => {
+          if (active) setVoiceConfigured(status.configured);
+        });
         // 先归位至右侧缩起态，再在下一帧丝滑吹出气泡，保证每次呼出动效 100% 连贯
         updatePhase("hidden");
         window.requestAnimationFrame(() => {
@@ -401,6 +464,60 @@ export function CaptureWindow() {
       ipc.onThemeChanged((nextTheme) => {
         if (active) setThemeMode(nextTheme);
       }),
+      ipc.onVoiceConfigChanged((configured) => {
+        if (!active) return;
+        setVoiceConfigured(configured);
+        if (!configured && voiceActiveRef.current) {
+          voiceSessionIdRef.current = null;
+          voiceAnchorRef.current = null;
+          setVoiceState("idle");
+          setVoiceError(null);
+          void ipc.stopVoiceInput(true);
+        }
+      }),
+      ipc.onVoiceState((payload) => {
+        if (!active) return;
+        if (
+          voiceSessionIdRef.current !== null &&
+          payload.sessionId !== voiceSessionIdRef.current
+        ) {
+          return;
+        }
+        if (payload.state === "error") {
+          voiceSessionIdRef.current = null;
+          voiceAnchorRef.current = null;
+          setVoiceState("idle");
+          setVoiceError(payload.message ?? "语音连接异常，请稍后重试");
+        } else if (payload.state === "idle") {
+          voiceSessionIdRef.current = null;
+          voiceAnchorRef.current = null;
+          setVoiceState("idle");
+        } else {
+          setVoiceError(null);
+          setVoiceState(payload.state);
+        }
+      }),
+      ipc.onVoiceTranscript((payload) => {
+        if (!active) return;
+        if (
+          voiceSessionIdRef.current === null ||
+          payload.sessionId !== voiceSessionIdRef.current
+        ) {
+          return;
+        }
+        const anchor = voiceAnchorRef.current ?? { prefix: "", suffix: "" };
+        const spoken = `${payload.committedText}${payload.partialText}`;
+        const nextText = `${anchor.prefix}${spoken}${anchor.suffix}`;
+        updateText(nextText);
+        window.requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            const caret = anchor.prefix.length + spoken.length;
+            el.setSelectionRange(caret, caret);
+          }
+          syncWindowHeight();
+        });
+      }),
     ];
 
     return () => {
@@ -408,7 +525,7 @@ export function CaptureWindow() {
       clearPendingTimers();
       void Promise.all(unlistenPromises).then((fns) => fns.forEach((fn) => fn()));
     };
-  }, [clearPendingTimers, focusInput, updatePhase, updateText]);
+  }, [clearPendingTimers, focusInput, syncWindowHeight, updatePhase, updateText]);
 
   useEffect(() => {
     const handleBlur = () => {
@@ -417,6 +534,7 @@ export function CaptureWindow() {
         submitting ||
         dragging ||
         croppingImage ||
+        isVoiceActive ||
         phase !== "open"
       ) {
         return;
@@ -437,11 +555,18 @@ export function CaptureWindow() {
       window.removeEventListener("blur", handleBlur);
       window.removeEventListener("focus", handleFocus);
     };
-  }, [collapseAndHide, croppingImage, dragging, phase, submitting]);
+  }, [collapseAndHide, croppingImage, dragging, isVoiceActive, phase, submitting]);
 
   // 展开态空闲守护：连续 10 秒无任何键鼠/输入动作时自动平滑收起（暂存草稿防丢字）
   useEffect(() => {
-    if (phase !== "open" || dragging || croppingImage || submitting || escapeHint !== null) {
+    if (
+      phase !== "open" ||
+      dragging ||
+      croppingImage ||
+      isVoiceActive ||
+      submitting ||
+      escapeHint !== null
+    ) {
       if (idleTimerRef.current !== null) {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
@@ -495,7 +620,38 @@ export function CaptureWindow() {
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("wheel", resetIdleTimer);
     };
-  }, [collapseAndHide, dragging, escapeHint, phase, submitting]);
+  }, [collapseAndHide, croppingImage, dragging, escapeHint, isVoiceActive, phase, submitting]);
+
+  const handleToggleVoice = useCallback(async () => {
+    if (!voiceConfigured || submitting || phaseRef.current !== "open") return;
+    if (voiceActiveRef.current) {
+      void ipc.stopVoiceInput(false);
+      textareaRef.current?.focus();
+      return;
+    }
+
+    setVoiceError(null);
+    const el = textareaRef.current;
+    const current = textRef.current;
+    const selStart = el?.selectionStart ?? current.length;
+    const selEnd = el?.selectionEnd ?? current.length;
+    voiceAnchorRef.current = {
+      prefix: current.slice(0, selStart),
+      suffix: current.slice(selEnd),
+    };
+    setVoiceState("connecting");
+    try {
+      const sessionId = await ipc.startVoiceInput();
+      voiceSessionIdRef.current = sessionId;
+    } catch (err) {
+      voiceSessionIdRef.current = null;
+      voiceAnchorRef.current = null;
+      setVoiceState("idle");
+      setVoiceError(err instanceof Error ? err.message : String(err));
+    } finally {
+      textareaRef.current?.focus();
+    }
+  }, [submitting, voiceConfigured]);
 
   const handleStripContext = useCallback(async () => {
     if (submitting || phaseRef.current !== "open") return;
@@ -722,6 +878,11 @@ export function CaptureWindow() {
     if (submitting || phaseRef.current !== "open") return;
     const trimmed = textRef.current.trim();
     if (!trimmed && !selectionText && !hasImageRef.current) return;
+    if (voiceActiveRef.current) {
+      voiceSessionIdRef.current = null;
+      voiceAnchorRef.current = null;
+      setVoiceState("idle");
+    }
     setSubmitting(true);
     suppressBlurRef.current = true;
     const durationMs = Math.max(1, Math.round(performance.now() - openedAtRef.current));
@@ -741,6 +902,11 @@ export function CaptureWindow() {
     if (submitting || phaseRef.current !== "open") return;
     const trimmed = textRef.current.trim();
     if (!trimmed && !selectionText && !hasImageRef.current) return;
+    if (voiceActiveRef.current) {
+      voiceSessionIdRef.current = null;
+      voiceAnchorRef.current = null;
+      setVoiceState("idle");
+    }
     setSubmitting(true);
     suppressBlurRef.current = true;
     const hadImage = hasImageRef.current;
@@ -775,6 +941,12 @@ export function CaptureWindow() {
     void ipc.openReviewWindow();
   };
 
+  const handleOpenVoiceSettings = () => {
+    if (submitting || phase !== "open") return;
+    collapseAndHide(false, false, true);
+    void ipc.openReviewWindow("settings_voice");
+  };
+
   // 整窗快捷键监听：只要捕获窗展开即生效（防光标离开输入框失灵），同时保护 IME 选词与按钮原生回车
   useEffect(() => {
     if (phase !== "open") return;
@@ -788,6 +960,11 @@ export function CaptureWindow() {
           setCroppingImage(false);
           setCropRect(null);
           setImageError(null);
+          textareaRef.current?.focus();
+          return;
+        }
+        if (voiceActiveRef.current) {
+          void ipc.stopVoiceInput(false);
           textareaRef.current?.focus();
           return;
         }
@@ -818,6 +995,13 @@ export function CaptureWindow() {
               Boolean(ctx.sourceApp.trim() || ctx.sourceTitle.trim() || ctx.sourceAnchor));
           if (hasRemovableSource) {
             void handleStripContext();
+          }
+          return;
+        }
+        if (e.code === "KeyV" || lowerKey === "v") {
+          if (voiceConfigured) {
+            e.preventDefault();
+            void handleToggleVoice();
           }
           return;
         }
@@ -857,10 +1041,12 @@ export function CaptureWindow() {
     handleRemoveScreenshot,
     handleStripContext,
     handleSubmit,
+    handleToggleVoice,
     hasStagedImage,
     phase,
     selectionText,
     submitting,
+    voiceConfigured,
   ]);
 
   // 气泡浮窗自由拖动：卡片内任意非输入/非按钮区按住即可流畅拖动，靠近右缘自动磁吸同步停靠高度
@@ -943,7 +1129,7 @@ export function CaptureWindow() {
     if (selectionText) {
       return (
         <span
-          className="inline-flex h-[26px] max-w-[204px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors duration-150"
+          className="inline-flex h-[26px] min-w-0 max-w-[204px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors duration-150"
           style={{
             backgroundColor: showSelection ? "var(--status-ready-bg)" : "var(--chip-bg)",
             border: showSelection
@@ -993,27 +1179,27 @@ export function CaptureWindow() {
       if (hasImage) return null;
       return (
         <span
-          className="inline-flex h-[26px] items-center rounded-full px-2.5 text-[12px]"
+          className="inline-flex h-[26px] min-w-0 items-center rounded-full px-2.5 text-[12px]"
           style={{
             backgroundColor: "var(--chip-bg)",
             color: "var(--text-muted)",
           }}
         >
-          已移除选区和本地来源
+          <span className="truncate">已移除选区和本地来源</span>
         </span>
       );
     }
     if (ctx.source === "PrivacyBlocked") {
       return (
         <span
-          className="inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 text-[12px]"
+          className="inline-flex h-[26px] min-w-0 items-center gap-1 rounded-full px-2.5 text-[12px]"
           style={{
             backgroundColor: "var(--chip-bg)",
             color: "var(--text-muted)",
           }}
         >
-          <Lock size={11} />
-          <span>隐私进程已跳过</span>
+          <Lock size={11} className="shrink-0" />
+          <span className="truncate">隐私进程已跳过</span>
         </span>
       );
     }
@@ -1022,7 +1208,7 @@ export function CaptureWindow() {
     if (!hasWindowMeta && !ctx.sourceAnchor) return null;
     return (
       <span
-        className="inline-flex h-[26px] max-w-[200px] items-center gap-1.5 rounded-full px-2 text-[12px]"
+        className="inline-flex h-[26px] min-w-0 max-w-[200px] items-center gap-1.5 rounded-full px-2 text-[12px]"
         style={{
           backgroundColor: "var(--chip-bg)",
           border: "1px solid var(--chip-border)",
@@ -1123,27 +1309,6 @@ export function CaptureWindow() {
       return null;
     }
 
-    if (selectionText) {
-      return (
-        <button
-          type="button"
-          title="附带当前窗口画面 (Alt+S，也可 Ctrl+V 贴图)"
-          aria-label="附带当前画面"
-          disabled={submitting || imageBusy}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => void handleAttachScreenshot()}
-          className="qb-transition inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full p-0 hover:opacity-90 disabled:opacity-45"
-          style={{
-            backgroundColor: "var(--chip-bg)",
-            border: "1px solid var(--chip-border)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          <Camera size={13} />
-        </button>
-      );
-    }
-
     return (
       <button
         type="button"
@@ -1152,16 +1317,14 @@ export function CaptureWindow() {
         disabled={submitting || imageBusy}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => void handleAttachScreenshot()}
-        className="qb-transition inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px]/4 font-medium hover:opacity-90 disabled:opacity-45"
+        className="qb-transition inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full p-0 hover:opacity-90 disabled:opacity-45"
         style={{
           backgroundColor: "var(--chip-bg)",
           border: "1px solid var(--chip-border)",
           color: "var(--text-secondary)",
         }}
       >
-        <Camera size={12} />
-        <span>附带画面</span>
-        <span className="qb-mono translate-y-[1.5px] text-[10px]/4 font-normal opacity-55">Alt+S</span>
+        <Camera size={13} />
       </button>
     );
   };
@@ -1205,7 +1368,10 @@ export function CaptureWindow() {
         }`}
         style={{
           backgroundColor: "var(--bg-elevated)",
-          border: "1px solid var(--border-float)",
+          border:
+            voiceState === "recording"
+              ? "1px solid var(--status-ready-border)"
+              : "1px solid var(--border-float)",
           boxShadow: "var(--shadow-bubble)",
         }}
       >
@@ -1213,38 +1379,53 @@ export function CaptureWindow() {
         <span
           className={`qb-transition pointer-events-none absolute top-1/2 right-[-1px] h-[28px] w-[3px] -translate-y-1/2 rounded-l-full ${
             dockedToEdge ? "scale-y-100 opacity-85" : "scale-y-50 opacity-0"
-          }`}
+          } ${voiceState === "recording" ? "qb-anchor-recording" : ""}`}
           style={{
             backgroundColor: "var(--accent-beacon)",
             boxShadow: dockedToEdge ? "0 0 8px var(--accent-beacon-glow)" : "none",
           }}
         />
 
-        {/* 右上角极简「打开主面板」图标按钮（内嵌在展开态角落，零高度膨胀） */}
-        <button
-          type="button"
-          title={
-            showRevealedDot
-              ? `打开主面板（有 ${readyCount} 条待批阅）`
-              : "打开主面板（查看全部记录与设置）"
-          }
-          aria-label="打开主面板"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={handleOpenMainPanel}
-          className="qb-transition absolute top-2.5 right-3 z-10 inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent p-0 opacity-60 hover:opacity-100"
-          style={{ color: "var(--text-muted)" }}
-        >
-          <LayoutGrid size={14} />
-          {showRevealedDot && (
-            <span
-              className="pointer-events-none absolute top-0.5 right-0.5 h-[5px] w-[5px] rounded-full"
-              style={{
-                backgroundColor: "var(--accent-beacon)",
-                boxShadow: "0 0 6px var(--accent-beacon-glow)",
-              }}
-            />
-          )}
-        </button>
+        {/* 右上角极简轻操作组：[直接问 AI] + [打开主面板] */}
+        <div className="absolute top-2.5 right-3 z-10 flex items-center gap-1">
+          <button
+            type="button"
+            disabled={!canEscape || submitting}
+            title="Shift+Enter：直接问 AI（单向抛射至外部 AI）"
+            aria-label="直接问 AI"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleEscapeHatch()}
+            className="qb-transition inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent p-0 opacity-60 hover:opacity-100 disabled:cursor-default disabled:opacity-25"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <SparkEscapeIcon />
+          </button>
+
+          <button
+            type="button"
+            title={
+              showRevealedDot
+                ? `打开主面板（有 ${readyCount} 条待批阅）`
+                : "打开主面板（查看全部记录与设置）"
+            }
+            aria-label="打开主面板"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleOpenMainPanel}
+            className="qb-transition relative inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent p-0 opacity-60 hover:opacity-100"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <LayoutGrid size={14} />
+            {showRevealedDot && (
+              <span
+                className="pointer-events-none absolute top-0.5 right-0.5 h-[5px] w-[5px] rounded-full"
+                style={{
+                  backgroundColor: "var(--accent-beacon)",
+                  boxShadow: "0 0 6px var(--accent-beacon-glow)",
+                }}
+              />
+            )}
+          </button>
+        </div>
 
         {/* 极简拖拽顶把（按住气泡顶部或任意空白区域均可自由拖拽） */}
         <div
@@ -1268,6 +1449,13 @@ export function CaptureWindow() {
             value={text}
             onPaste={handlePaste}
             onChange={(e) => {
+              if (voiceActiveRef.current) {
+                voiceSessionIdRef.current = null;
+                voiceAnchorRef.current = null;
+                setVoiceState("idle");
+                void ipc.stopVoiceInput(false);
+              }
+              if (voiceError) setVoiceError(null);
               updateText(e.target.value);
               syncWindowHeight();
             }}
@@ -1278,7 +1466,7 @@ export function CaptureWindow() {
                   ? "记下此刻的想法，或直接回车留存画面..."
                   : "记下此刻闪过的念头、疑问或速记..."
             }
-            className="w-full resize-none border-0 bg-transparent p-0 pr-7 text-[15px] leading-[1.55] outline-none select-text placeholder:opacity-55"
+            className="w-full resize-none border-0 bg-transparent p-0 pr-14 text-[15px] leading-[1.55] outline-none select-text placeholder:opacity-55"
             style={{
               color: "var(--text-primary)",
               fontFamily: "var(--font-sans)",
@@ -1502,8 +1690,26 @@ export function CaptureWindow() {
             </div>
           )}
 
+          {!imageError && voiceError && (
+            <div
+              className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px]"
+              style={{ color: "var(--accent-challenge)" }}
+            >
+              <span className="truncate">{voiceError}</span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleOpenVoiceSettings}
+                className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[11.5px] font-medium underline hover:opacity-80"
+                style={{ color: "inherit" }}
+              >
+                检查设置
+              </button>
+            </div>
+          )}
+
           <div className="mt-2.5 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
               {renderSelectionOrSourceCapsule()}
               {renderImageCapsule()}
             </div>
@@ -1517,22 +1723,67 @@ export function CaptureWindow() {
               </span>
             ) : (
               <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={!canEscape || submitting}
-                  title="Shift+Enter：直接问 AI（单向抛射至外部 AI）"
-                  aria-label="直接问 AI"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void handleEscapeHatch()}
-                  className="qb-transition inline-flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-full p-0 hover:opacity-90 disabled:cursor-default disabled:opacity-40"
-                  style={{
-                    backgroundColor: "var(--escape-bg)",
-                    border: "1px solid var(--chip-border)",
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  <SparkEscapeIcon />
-                </button>
+                {voiceConfigured &&
+                  (voiceState === "connecting" ? (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      title="正在连接语音..."
+                      aria-label="停止语音连接"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void handleToggleVoice()}
+                      className="qb-transition inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
+                      style={{
+                        backgroundColor: "var(--status-ready-bg)",
+                        border: "1px solid var(--status-ready-border)",
+                        color: "var(--status-ready-fg)",
+                      }}
+                    >
+                      <Loader2 size={12} className="animate-spin" />
+                      <span>连接中</span>
+                    </button>
+                  ) : voiceState === "recording" ? (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      title="点击停止语音输入 (Alt+V)"
+                      aria-label="停止语音输入"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void handleToggleVoice()}
+                      className="qb-transition inline-flex h-[28px] cursor-pointer items-center gap-2 rounded-full px-2.5 text-[12px] font-medium"
+                      style={{
+                        backgroundColor: "var(--status-ready-bg)",
+                        border: "1px solid var(--status-ready-border)",
+                        color: "var(--status-ready-fg)",
+                      }}
+                    >
+                      <span className="inline-flex items-center gap-[2px]" aria-hidden="true">
+                        <span className="qb-voice-wave-bar" />
+                        <span className="qb-voice-wave-bar" />
+                        <span className="qb-voice-wave-bar" />
+                      </span>
+                      <span className="qb-mono text-[11.5px] tabular-nums">
+                        {formatVoiceClock(voiceElapsedSec)}
+                      </span>
+                      <span
+                        className="inline-block h-[7px] w-[7px] rounded-[1.5px]"
+                        style={{ backgroundColor: "var(--accent-beacon)" }}
+                      />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      title="语音输入 (Alt+V)"
+                      aria-label="语音输入"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void handleToggleVoice()}
+                      className="qb-transition inline-flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 opacity-70 hover:opacity-100 disabled:cursor-default disabled:opacity-35"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <Mic size={16} strokeWidth={1.9} />
+                    </button>
+                  ))}
 
                 <button
                   type="button"
