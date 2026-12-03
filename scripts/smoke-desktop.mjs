@@ -1482,7 +1482,7 @@ async function run() {
           const key = document.querySelector('.qb-shortcut-row kbd');
           const gestures = [...document.querySelectorAll('.qb-shortcut-row > span.qb-shortcut-cap')];
           const reference = getComputedStyle(key);
-          return gestures.length === 2 && gestures.every((gesture) => {
+          return gestures.length === 3 && gestures.every((gesture) => {
             const style = getComputedStyle(gesture);
             return ['height', 'borderRadius', 'border', 'color', 'backgroundColor', 'boxShadow']
               .every((property) => reference[property] === style[property]);
