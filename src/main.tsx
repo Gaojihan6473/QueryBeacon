@@ -1,6 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { applyTheme, readInitialThemeMode } from "./shared/theme";
 import "./styles/global.css";
 import { CaptureWindow } from "./windows/CaptureWindow";
 import { EdgeWindow } from "./windows/EdgeWindow";
@@ -74,8 +75,13 @@ class WindowErrorBoundary extends React.Component<
   }
 }
 
+const win = resolveWindow();
+if (win === "review") {
+  document.documentElement.dataset.window = win;
+  applyTheme(readInitialThemeMode());
+}
+
 function RootWindow() {
-  const win = resolveWindow();
   if (win === "edge") return <EdgeWindow />;
   if (win === "capture") return <CaptureWindow />;
   if (win === "splash") return <SplashWindow />;

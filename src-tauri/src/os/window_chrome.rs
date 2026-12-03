@@ -58,39 +58,26 @@ pub fn strip_transparent_window_frame(win: &WebviewWindow) {
 #[cfg(not(windows))]
 pub fn strip_transparent_window_frame(_win: &WebviewWindow) {}
 
-/// 为边缘停靠耳片等辅助浮窗设置 `WS_EX_NOACTIVATE`，点击时不主动抢占外部应用焦点，
-/// 保障「先划词 → 点右侧耳片」时原窗口选区与前台状态不被破坏。
 #[cfg(windows)]
-pub fn apply_no_activate_style(win: &WebviewWindow) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
-    };
+pub fn disable_window_transitions(win: &WebviewWindow) {
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 
     if let Ok(raw_hwnd) = win.hwnd() {
-        let hwnd = HWND(raw_hwnd.0);
+        let disabled = BOOL(1);
         unsafe {
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next_style = ex_style | (WS_EX_NOACTIVATE.0 as isize);
-            if next_style != ex_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
+            let _ = DwmSetWindowAttribute(
+                HWND(raw_hwnd.0),
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                std::ptr::from_ref(&disabled).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
         }
     }
 }
 
 #[cfg(not(windows))]
-pub fn apply_no_activate_style(_win: &WebviewWindow) {}
+pub fn disable_window_transitions(_win: &WebviewWindow) {}
 
 /// 获取主屏工作区物理像素范围（自动避开任务栏）。
 #[cfg(windows)]

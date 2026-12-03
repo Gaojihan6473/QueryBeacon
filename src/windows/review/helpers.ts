@@ -26,6 +26,34 @@ export function formatShortTime(unixMs: number): string {
   return `${dt.getMonth() + 1}/${dt.getDate()} ${hh}:${mm}`;
 }
 
+export function formatClockTime(unixMs: number): string {
+  const dt = new Date(unixMs);
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function getDateGroupKey(unixMs: number): string {
+  const dt = new Date(unixMs);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function formatDateGroupLabel(unixMs: number): string {
+  const dt = new Date(unixMs);
+  const now = new Date();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const monthDay = `${dt.getMonth() + 1}月${dt.getDate()}日`;
+
+  if (dt.toDateString() === now.toDateString()) return `今天 · ${monthDay}`;
+  if (dt.toDateString() === yesterday.toDateString()) return `昨天 · ${monthDay}`;
+  if (dt.getFullYear() === now.getFullYear()) return monthDay;
+  return `${dt.getFullYear()}年${monthDay}`;
+}
+
 const SYMBOL_FLAG_LABELS: Record<string, string> = {
   "?": "存疑标记 · ?",
   "？": "存疑标记 · ?",
@@ -86,6 +114,13 @@ export function formatSourceName(sourceTitle: string, sourceApp: string): string
   const title = sourceTitle.trim();
   const app = sourceApp.trim();
   return title || app || "纯独立念头";
+}
+
+/** 左侧记录列表的精简来源名：纯独立念头返回 null 保持留白，外部来源先剥离浏览器后缀 */
+export function formatListSourceName(sourceTitle: string, sourceApp: string): string | null {
+  const attr = formatSourceAttribution(sourceTitle, sourceApp);
+  if (attr.isPureThought) return null;
+  return attr.primary;
 }
 
 export interface SourceAttribution {
@@ -384,7 +419,23 @@ export function getEscapeTargetName(escapeTargetUrl?: string | null): string {
   return matched ? matched.name : "AI";
 }
 
-export function formatRecordAsMarkdown(rec: BeaconRecordItem): string {
+export type MarkdownExportableRecord = Pick<
+  BeaconRecordItem,
+  | "rawInput"
+  | "userNote"
+  | "contextText"
+  | "imagePath"
+  | "sourceApp"
+  | "sourceTitle"
+  | "sourceAnchor"
+  | "createdAt"
+  | "restoredQuestion"
+  | "hookSentence"
+  | "coreInsights"
+  | "modules"
+>;
+
+export function formatRecordAsMarkdown(rec: MarkdownExportableRecord): string {
   const hasImage = Boolean(rec.imagePath);
   const title = getPrimaryQuestionTitle(rec.rawInput, rec.restoredQuestion, rec.contextText, hasImage);
   const subQuestion = getAiSubQuestion(rec.rawInput, rec.restoredQuestion);

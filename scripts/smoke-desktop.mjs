@@ -17,6 +17,7 @@ function parseScreenshotDir() {
 }
 
 const SCREENSHOT_DIR = parseScreenshotDir();
+const DOCK_COMPOSITOR_STATE = process.argv.find((arg) => arg.startsWith("--dock-compositor="))?.split("=")[1];
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -51,6 +52,24 @@ function findWindowTarget(targets, windowName) {
       typeof t.url === "string" &&
       t.url.includes(`window=${windowName}`),
   );
+}
+
+function verifyDesktopDock({ scale, frames, pointerError }) {
+  if (pointerError) throw new Error(pointerError);
+  const firstEdge = frames.findIndex((frame) => frame.edgeVisible);
+  const width = 26 * scale;
+  const before = frames[firstEdge - 1];
+  const after = frames[firstEdge];
+  const maxColorChange = (a, b) => Math.max(...a.map((value, index) => Math.abs(value - b[index])));
+  if (!before?.splashVisible || !after || after.splashVisible ||
+      Math.abs(before.width - width) > 3 || Math.abs(after.width - width) > 3 ||
+      maxColorChange(before.core, after.core) > 3 || maxColorChange(before.shadow, after.shadow) > 7 ||
+      frames.slice(firstEdge, firstEdge + 4).some((frame) => maxColorChange(frame.core, after.core) > 16)) {
+    throw new Error(`Desktop handoff changed the silhouette or shadow: ${JSON.stringify({
+      scale, before, after, next: frames.slice(firstEdge + 1, firstEdge + 4),
+    })}`);
+  }
+  return { scale, beforeWidth: before.width, afterWidth: after.width, frames: frames.length };
 }
 
 class CdpSession {
@@ -176,18 +195,8 @@ async function run() {
   const webviewDir = path.join(tmpDir, "webview2");
   fs.mkdirSync(webviewDir, { recursive: true });
 
-  console.log(`[smoke] Launching isolated Release binary (CDP port ${CDP_PORT})...`);
-  const child = spawn(EXE_PATH, [], {
-    cwd: ROOT,
-    stdio: "ignore",
-    env: {
-      ...process.env,
-      QUERYBEACON_TEST_DATA_DIR: tmpDir,
-      WEBVIEW2_USER_DATA_FOLDER: webviewDir,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
-    },
-  });
-
+  let child;
+  let compositorFixture;
   const sessions = [];
   const allErrors = [];
 
@@ -222,6 +231,33 @@ async function run() {
   };
 
   try {
+    const compositorResult = path.join(tmpDir, "dock-compositor.json");
+    let compositorError = "";
+    if (DOCK_COMPOSITOR_STATE) {
+      const readyPath = path.join(tmpDir, "dock-compositor.ready");
+      compositorFixture = spawn("powershell.exe", [
+        "-NoProfile", "-STA", "-File", path.join(ROOT, "scripts", "smoke-dock-compositor.ps1"),
+        "-ReadyPath", readyPath, "-ResultPath", compositorResult,
+      ], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+      compositorFixture.stderr.setEncoding("utf8");
+      compositorFixture.stderr.on("data", (chunk) => { compositorError += chunk; });
+      await waitFor(() => fs.existsSync(readyPath), {
+        timeoutMs: 9_000, label: "synthetic Windows desktop background for the dock",
+      }).catch((error) => { throw new Error(`${error.message}\n${compositorError}`, { cause: error }); });
+    }
+
+    console.log(`[smoke] Launching isolated Release binary (CDP port ${CDP_PORT})...`);
+    child = spawn(EXE_PATH, [], {
+      cwd: ROOT,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        QUERYBEACON_TEST_DATA_DIR: tmpDir,
+        WEBVIEW2_USER_DATA_FOLDER: webviewDir,
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
+      },
+    });
+
     // 1. 等待基础常驻窗口就绪
     const { edgeTarget, captureTarget } = await waitFor(
       async () => {
@@ -237,6 +273,64 @@ async function run() {
 
     const edge = await attach(edgeTarget, "edge");
     const capture = await attach(captureTarget, "capture");
+    const emitEdge = (event, payload) => edge.evalJson(`window.__TAURI_INTERNALS__.invoke('plugin:event|emit_to', ${JSON.stringify({
+      target: { kind: "AnyLabel", label: "beacon-edge" }, event, payload,
+    })})`);
+    if (DOCK_COMPOSITOR_STATE === "lit" || DOCK_COMPOSITOR_STATE === "hovered") {
+      const willHover = DOCK_COMPOSITOR_STATE === "hovered";
+      await waitFor(() => edge.evalJson(`Boolean(document.querySelector('.qb-dock-tab[data-docked="false"]'))`), {
+        timeoutMs: 1_500, label: "stationary edge pose before the startup handoff",
+      });
+      await emitEdge("beacon:edge-state", { visualState: "revealed", readyCount: 2, estimatedMinutes: 1, capturePaused: false });
+      await emitEdge("beacon:edge-hover", willHover);
+    }
+    if (!(await edge.evalJson(`matchMedia('(prefers-reduced-motion: reduce)').matches`))) {
+      const splashTarget = await waitFor(
+        async () => findWindowTarget(await listTargets(), "splash"),
+        { timeoutMs: 4_000, intervalMs: 25, label: "splash animation target" },
+      );
+      const splash = await attach(splashTarget, "splash");
+      const landing = await splash.evalJson(`(async () => {
+        const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+        let flight;
+        while (!flight) {
+          await frame();
+          flight = document.querySelector('.qb-splash-carrier')?.getAnimations()
+            .find((animation) => animation.animationName === 'qbSplashFly');
+        }
+        const card = document.querySelector('.qb-splash-card');
+        const mark = card.querySelector('svg');
+        const morph = card.getAnimations().find((animation) => animation.animationName === 'qbSplashCardMorph');
+        const markMorph = mark.getAnimations().find((animation) => animation.animationName === 'qbSplashMarkMorph');
+        const synchronized = [morph, markMorph].every((animation) => {
+          const timing = animation?.effect.getTiming();
+          const flightTiming = flight.effect.getTiming();
+          return timing?.delay === flightTiming.delay && timing.duration === flightTiming.duration;
+        });
+        let clippedBeforeArrival = false;
+        let arrivedWithFullMark = false;
+        const sample = () => {
+          const cardBox = card.getBoundingClientRect();
+          const markBox = mark.getBoundingClientRect();
+          const gap = innerWidth - cardBox.right;
+          const fullMark = markBox.right <= cardBox.right + 0.5;
+          clippedBeforeArrival ||= gap > 1 && !fullMark;
+          arrivedWithFullMark ||= Math.abs(gap) <= 1 && fullMark;
+          if (flight.playState !== 'finished') requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+        await flight.finished;
+        const rect = card.getBoundingClientRect();
+        return { width: rect.width, height: rect.height, rightGap: innerWidth - rect.right,
+          markCount: card.querySelectorAll('svg').length, synchronized, clippedBeforeArrival, arrivedWithFullMark };
+      })()`);
+      if (Math.abs(landing.width - 26) > 1 || Math.abs(landing.height - 48) > 1 ||
+          Math.abs(landing.rightGap) > 1 || landing.markCount !== 1 || !landing.synchronized ||
+          landing.clippedBeforeArrival || !landing.arrivedWithFullMark) {
+        throw new Error(`Splash did not land flush at the dock geometry: ${JSON.stringify(landing)}`);
+      }
+      console.log("[smoke] The splash card and its single mark land together at the right-edge dock.");
+    }
     await capture.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
@@ -251,9 +345,26 @@ async function run() {
     );
     console.log("[smoke] Splash handoff completed cleanly.");
 
+    if (DOCK_COMPOSITOR_STATE) {
+      const expectedWidth = { idle: 26, lit: 34, hovered: 49 }[DOCK_COMPOSITOR_STATE];
+      await waitFor(() => edge.evalJson(`(() => {
+        const dock = document.querySelector('.qb-dock-tab[data-docked="true"]');
+        return dock && Math.abs(dock.getBoundingClientRect().width - ${expectedWidth}) < 1;
+      })()`), { timeoutMs: 3_000, label: `edge restores ${DOCK_COMPOSITOR_STATE} state after handoff` });
+      await waitFor(() => fs.existsSync(compositorResult), {
+        timeoutMs: 10_000, label: "composited desktop frames and physical pointer input after the dock handoff",
+      }).catch((error) => { throw new Error(`${error.message}\n${compositorError}`, { cause: error }); });
+      const measured = verifyDesktopDock(JSON.parse(fs.readFileSync(compositorResult, "utf8")));
+      console.log(`[smoke] Desktop composition (${DOCK_COMPOSITOR_STATE}): ${JSON.stringify(measured)}`);
+      console.log("[smoke] Real pointer entry, exit and re-entry follow the dock passthrough without hiding it.");
+      const liveState = await edge.evalJson(`window.__TAURI_INTERNALS__.invoke('get_edge_state')`);
+      await emitEdge("beacon:edge-state", liveState);
+      await emitEdge("beacon:edge-hover", false);
+    }
+
     // 2. 验证停靠小块已挂载且零报错
     const edgeButtonExists = await waitFor(
-      () => edge.evalJson(`Boolean(document.querySelector('button[aria-label*="停靠小块"]'))`),
+      () => edge.evalJson(`Boolean(document.querySelector('button[data-docked="true"][aria-label*="停靠小块"]:not(.qb-dock-pulse)'))`),
       { timeoutMs: 5_000, label: "edge dock button mount" },
     );
     if (!edgeButtonExists) throw new Error("Edge dock button failed to mount");
@@ -262,10 +373,75 @@ async function run() {
       { timeoutMs: 5_000, label: "capture input mount" },
     );
 
+    // 2.5 验证右缘停靠耳片悬停轻圆微钮（D1：24×24、无文字提示气泡、亮灯态显示 5px 暖光点）
+    const originalEdgeState = await edge.evalJson(`window.__TAURI_INTERNALS__.invoke('get_edge_state')`);
+    await emitEdge("beacon:edge-state", {
+      visualState: "idle",
+      readyCount: 0,
+      estimatedMinutes: 0,
+      capturePaused: false,
+    });
+    await emitEdge("beacon:edge-hover", true);
+    await waitFor(
+      () => edge.evalJson(`(() => {
+        const btn = document.querySelector('button[data-edge-panel-btn="true"]');
+        if (!btn) return false;
+        const rect = btn.getBoundingClientRect();
+        const style = getComputedStyle(btn);
+        return Math.abs(rect.width - 24) < 1.5
+          && Math.abs(rect.height - 24) < 1.5
+          && parseFloat(style.opacity) > 0.9
+          && style.pointerEvents !== "none"
+          && btn.innerText.trim() === ""
+          && !btn.hasAttribute("title")
+          && btn.querySelectorAll("span").length === 0;
+      })()`),
+      { timeoutMs: 3_000, label: "edge D1 panel button appears cleanly on unlit hover without text tooltip" },
+    );
+    await emitEdge("beacon:edge-state", {
+      visualState: "revealed",
+      readyCount: 2,
+      estimatedMinutes: 1,
+      capturePaused: false,
+    });
+    await waitFor(
+      () => edge.evalJson(`(() => {
+        const btn = document.querySelector('button[data-edge-panel-btn="true"]');
+        const dot = btn?.querySelector('span');
+        if (!dot) return false;
+        const rect = dot.getBoundingClientRect();
+        return Math.abs(rect.width - 5) < 1.5 && Math.abs(rect.height - 5) < 1.5;
+      })()`),
+      { timeoutMs: 3_000, label: "edge D1 panel button displays 5px amber dot when lit" },
+    );
+    await emitEdge("beacon:edge-hover", false);
+    await emitEdge("beacon:edge-state", originalEdgeState);
+    await waitFor(
+      () => edge.evalJson(`(() => {
+        const btn = document.querySelector('button[data-edge-panel-btn="true"]');
+        return Boolean(btn) && getComputedStyle(btn).pointerEvents === "none";
+      })()`),
+      { timeoutMs: 3_000, label: "edge D1 panel button hides after hover exit" },
+    );
+    console.log("[smoke] Edge D1 panel micro-button verified (24px, tooltip-free, lit dot, hover hide).");
+
+    if (process.argv.includes("--dock-only")) {
+      const errors = sessions.flatMap((session) => session.errors);
+      if (errors.length) throw new Error(errors.join("\n"));
+      console.log("[smoke] PASS — startup and dock verified with zero errors.");
+      return;
+    }
+
     // 3. 若首次启动无 API Key 自动弹出了引导设置窗，先验证非白屏再关闭，确保后续测试“从零动态创建主面板”
-    await sleep(450);
-    const initialTargets = await listTargets();
-    const initialReviewTarget = findWindowTarget(initialTargets, "review");
+    let initialReviewTarget = null;
+    try {
+      initialReviewTarget = await waitFor(
+        async () => findWindowTarget(await listTargets(), "review"),
+        { timeoutMs: 2_000, intervalMs: 150, label: "optional initial guided review window" },
+      );
+    } catch {
+      initialReviewTarget = null;
+    }
     if (initialReviewTarget) {
       const initialReview = await attach(initialReviewTarget, "review-initial");
       const initialText = await waitFor(
@@ -294,6 +470,7 @@ async function run() {
 
     const deletedRecordText = "撤销删除冒烟测试记录";
     const deletedRecordNote = "恢复时应保留这条批注";
+    const failedRecordText = "失败状态底栏冒烟测试记录";
     const readyRecords = [
       { text: "已阅提示冒烟测试记录", note: null, tags: [] },
       {
@@ -304,8 +481,14 @@ async function run() {
         sourceTitle: "上下文来源示例 - Google Gemini",
         sourceAnchor: "https://example.com",
       },
-      { text: "切换记录的第三条正文", note: "第三条的批注", tags: ["协作设计"] },
+      { text: "切换记录的第三条正文", note: "第三条的批注", tags: ["协作设计"], imagePath: "attachments/smoke-record-preview.jpg" },
     ];
+    // Small local JPEG for selecting a screenshot-only record through both lists.
+    fs.mkdirSync(path.join(tmpDir, "attachments"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, readyRecords[2].imagePath), Buffer.from(
+      "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCgI5RAAP/Z",
+      "base64",
+    ));
     const db = new DatabaseSync(path.join(tmpDir, "querybeacon.db"));
     try {
       const now = Date.now();
@@ -313,16 +496,20 @@ async function run() {
         source_title, status, created_at, reviewed_at, expires_at, user_note)
         VALUES ('smoke-delete-undo', ?, 'normal', 'None', '', '', 'archived', ?, ?, ?, ?)`)
         .run(deletedRecordText, now, now, now, deletedRecordNote);
+      db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app,
+        source_title, status, created_at, expires_at)
+        VALUES ('smoke-failed-footer', ?, 'normal', 'None', '', '', 'failed', ?, ?)`)
+        .run(failedRecordText, now - 5000, now + 60_000);
       const insertReady = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source,
-        source_app, source_title, source_anchor, status, created_at, analyzed_at, expires_at, user_note)
-        VALUES (?, ?, 'normal', 'None', '', ?, ?, 'ready', ?, ?, ?, ?)`);
+        source_app, source_title, source_anchor, status, created_at, analyzed_at, expires_at, user_note, image_path)
+        VALUES (?, ?, 'normal', 'None', '', ?, ?, 'ready', ?, ?, ?, ?, ?)`);
       const insertAnalysis = db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
         core_insights_json, modules_json, topic_tags_json, model_used, created_at)
         VALUES (?, '测试问题', '测试线索', '[]', ?, ?, 'smoke', ?)`);
-      for (const [index, { text, note, tags, modules = [], sourceTitle = "", sourceAnchor = null }] of readyRecords.entries()) {
+      for (const [index, { text, note, tags, modules = [], sourceTitle = "", sourceAnchor = null, imagePath = null }] of readyRecords.entries()) {
         const id = insertReady.run(
           `smoke-ready-${index}`, text, sourceTitle, sourceAnchor,
-          now - 1000 * (index + 1), now, now + 60_000, note,
+          now - 1000 * (index + 1), now, now + 60_000, note, imagePath,
         ).lastInsertRowid;
         insertAnalysis.run(id, JSON.stringify(modules), JSON.stringify(tags), now);
       }
@@ -331,15 +518,22 @@ async function run() {
     }
 
     // 4. 从独立 Windows 文本控件读取真实选区，覆盖两个生产入口。
-    const verifyNativeSelection = (label) => waitFor(
-      () => capture.evalJson(`(() => {
-        const preview = document.getElementById('capture-selection-preview');
-        return Boolean(document.querySelector('.qb-bubble-open') &&
-          document.querySelector('button[aria-controls="capture-selection-preview"]') &&
-          preview?.textContent.includes('QueryBeacon native selection 49037'));
-      })()`),
-      { timeoutMs: 5_000, label },
-    );
+    const verifyNativeSelection = async (label) => {
+      let state;
+      await waitFor(async () => {
+        state = await capture.evalJson(`(() => {
+          const preview = document.getElementById('capture-selection-preview');
+          return {
+            phase: document.querySelector('.qb-bubble-shell')?.className,
+            selectionToggle: Boolean(document.querySelector('button[aria-controls="capture-selection-preview"]')),
+            hasFixtureText: preview?.textContent.includes('QueryBeacon native selection 49037') ?? false,
+          };
+        })()`);
+        return state.phase?.includes('qb-bubble-open') && state.selectionToggle && state.hasFixtureText;
+      }, { timeoutMs: 5_000, label }).catch((error) => {
+        throw new Error(`${error.message}. Last capture state: ${JSON.stringify(state)}`, { cause: error });
+      });
+    };
     await withNativeCaptureFixture({ name: "alt", doubleAlt: true }, async () => {
       await verifyNativeSelection("native selection via the right Alt hook");
       await capture.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', {
@@ -500,6 +694,13 @@ async function run() {
       hasStagedScreenshot: true,
       sourceTitle: "控制台-讯飞开放平台-语音听写流式版接口文档",
     });
+    // Let the capture-opened handler finish its native credential refresh before injecting voice state.
+    await waitFor(
+      () => capture.evalJson(`document.querySelector('.qb-bubble-open button[aria-label="移除本地来源"]')
+        ?.parentElement.textContent.includes('讯飞') === true`),
+      { timeoutMs: 3_000, label: "voice layout fixture applied before simulating recording" },
+    );
+    await capture.evalJson(`window.__TAURI_INTERNALS__.invoke('get_voice_credential_status').then(() => true)`);
     await emitCaptureEvent("beacon:voice-config-changed", true);
     await emitCaptureEvent("beacon:voice-state", { sessionId: 999, state: "recording", message: null });
     await waitFor(
@@ -605,23 +806,39 @@ async function run() {
 
     const renderedText = await waitFor(
       async () => {
-        const text = await review.evalJson(`document.body.innerText.trim()`);
-        if (
-          text.includes("QueryBeacon") &&
-          text.includes("待批阅") &&
-          text.includes("全部记录") &&
-          text.includes("设置")
-        ) {
-          return text;
-        }
-        return null;
+        const ready = await review.evalJson(`(() => {
+          const text = document.body.innerText.trim();
+          const hasTabs = text.includes("QueryBeacon") && text.includes("待批阅") && text.includes("全部记录");
+          const hasSettingsIcon = Boolean(document.querySelector('button[aria-label="设置"]'));
+          const hasWinControls = Boolean(
+            document.querySelector('button[aria-label="最小化"]') &&
+            document.querySelector('button[aria-label="最大化窗口"]') &&
+            document.querySelector('button[aria-label="关闭窗口"]')
+          );
+          return hasTabs && hasSettingsIcon && hasWinControls ? text : null;
+        })()`);
+        return ready;
       },
-      { timeoutMs: 8_000, label: "beacon-review non-blank DOM render" },
+      { timeoutMs: 8_000, label: "beacon-review non-blank DOM render with two-tab header and window controls" },
     );
     if (renderedText.includes("界面加载出现异常")) {
       throw new Error(`Review window hit ErrorBoundary: ${renderedText}`);
     }
     console.log("[smoke] Main panel created & rendered cleanly (zero white screen).");
+
+    // 验证顶栏最大化 / 还原按钮与 Rust 状态同步
+    const initialSize = await review.evalJson(`({ w: innerWidth, h: innerHeight })`);
+    await review.evalJson(`document.querySelector('button[aria-label="最大化窗口"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('button[aria-label="还原窗口"]')) && innerWidth >= ${initialSize.w}`),
+      { timeoutMs: 3_000, label: "review window maximize sync" },
+    );
+    await review.evalJson(`document.querySelector('button[aria-label="还原窗口"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('button[aria-label="最大化窗口"]'))`),
+      { timeoutMs: 3_000, label: "review window restore sync" },
+    );
+    console.log("[smoke] Main window minimize/maximize controls synced cleanly.");
 
     const clickButtonByText = async (label, exact = false) => {
       const clicked = await review.evalJson(`(() => {
@@ -690,16 +907,147 @@ async function run() {
         { timeoutMs: 3_000, label: `one body and one note for the selected record "${text}"` },
       );
     };
-    const verifyAiDisclosure = async () => {
-      await waitFor(() => review.evalJson(`Array.from(document.querySelectorAll('button')).some(
-        (button) => button.innerText.includes('查看AI线索') && !button.innerText.includes('个视角'),
-      )`), { timeoutMs: 3_000, label: "collapsed AI disclosure omits the perspective count" });
-      await clickButtonByText("查看AI线索");
-      await clickButtonByText("直观类比", true);
-      await waitFor(() => review.evalJson(`document.body.innerText.includes('测试类比内容')`), {
-        timeoutMs: 3_000, label: "expanded AI disclosure still shows the selected perspective",
+
+    const verifyImageClip = async (text, fromCache) => {
+      const readClip = `(() => {
+        const clip = document.querySelector('.qb-context-clip');
+        const thumb = clip?.querySelector('button.qb-context-thumb');
+        const note = document.querySelector('textarea[aria-label="Markdown 批注"]');
+        if (!clip || !thumb || !note) return null;
+        const { x, y, width, height } = clip.getBoundingClientRect();
+        return { bounds: [x, y, width, height, note.getBoundingClientRect().top],
+          ready: !thumb.disabled && Boolean(thumb.querySelector('img')?.naturalWidth),
+          enabled: !thumb.disabled };
+      })()`;
+      const first = await review.evalJson(`new Promise((resolve) => {
+        const button = [...document.querySelectorAll('aside button')]
+          .find((row) => row.textContent.includes(${JSON.stringify(text)}));
+        if (!button) return resolve(null);
+        const observer = new MutationObserver(() => {
+          if (${bodyEditor}?.value !== ${JSON.stringify(text)}) return;
+          observer.disconnect();
+          clearTimeout(deadline);
+          resolve(${readClip});
+        });
+        observer.observe(document.querySelector('main'), { childList: true, subtree: true });
+        const deadline = setTimeout(() => { observer.disconnect(); resolve(null); }, 1500);
+        button.click();
+      })`);
+      if (!first || (fromCache && !first.enabled)) {
+        throw new Error("The screenshot record should reserve its thumbnail on the first render and reuse it on return");
+      }
+      const ready = await waitFor(async () => {
+        const clip = await review.evalJson(readClip);
+        return clip?.ready ? clip : null;
+      }, { timeoutMs: 3_000, label: "stored screenshot thumbnail decoded" });
+      if (ready.bounds.some((value, index) => Math.abs(value - first.bounds[index]) > 1)) {
+        throw new Error(`The context card or notes moved when the thumbnail loaded: ${JSON.stringify({ first, ready })}`);
+      }
+      await review.evalJson(`document.querySelector('button.qb-context-thumb').click()`);
+      await waitFor(() => review.evalJson(`Boolean(document.querySelector('img[alt="现场截图原图"]')?.naturalWidth)`), {
+        timeoutMs: 3_000, label: "open the full screenshot from its thumbnail",
       });
-      await clickButtonByText("收起AI线索");
+      await review.evalJson(`document.querySelector('button[aria-label="关闭截图预览"]').click()`);
+    };
+    const verifyAiDisclosure = async () => {
+      await waitFor(() => review.evalJson(`(() => {
+        const footer = document.querySelector('footer.qb-detail-footer');
+        const trigger = footer?.querySelector('button[data-ai-trigger="ready"]');
+        const disclosure = document.querySelector('[data-ai-disclosure="true"]');
+        if (!footer || !trigger || !disclosure) return false;
+        const text = trigger.innerText.trim();
+        const rect = disclosure.getBoundingClientRect();
+        const footerRect = footer.getBoundingClientRect();
+        return text === 'AI线索' &&
+          !text.includes('Space') &&
+          !text.includes('个视角') &&
+          trigger.getAttribute('aria-expanded') === 'false' &&
+          getComputedStyle(disclosure).visibility === 'hidden' &&
+          rect.top >= footerRect.top - 1 &&
+          !document.body.innerText.includes('记于 ') &&
+          !document.body.innerText.includes('仅供参考');
+      })()`), { timeoutMs: 3_000, label: "collapsed AI drawer stays tucked below the footer without Space badge, timestamp, or disclaimer" });
+
+      const toggleAiAndObserve = async (expanded) => {
+        const result = await review.evalJson(`(async () => {
+          const footer = document.querySelector('footer.qb-detail-footer');
+          const trigger = footer?.querySelector('button[data-ai-trigger="ready"]');
+          const disclosure = document.querySelector('[data-ai-disclosure="true"]');
+          const started = performance.now();
+          const initialTop = disclosure.getBoundingClientRect().top;
+          const scroller = document.querySelector('[data-detail-scroll="true"]');
+          const initialClientWidth = scroller?.clientWidth ?? 0;
+          const tops = [];
+          let horizontalShifted = false;
+          trigger.click();
+          while (performance.now() - started < 1000) {
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+            const footerRect = footer.getBoundingClientRect();
+            const rect = disclosure.getBoundingClientRect();
+            const visibility = getComputedStyle(disclosure).visibility;
+            if (scroller && scroller.clientWidth !== initialClientWidth) {
+              horizontalShifted = true;
+            }
+            tops.push(rect.top);
+            const attrMatch = trigger.getAttribute('aria-expanded') === String(${expanded}) &&
+              disclosure.getAttribute('data-expanded') === String(${expanded});
+            const settled = ${expanded}
+              ? attrMatch &&
+                visibility === 'visible' &&
+                rect.height > 40 &&
+                Math.abs(rect.bottom - footerRect.top) <= 2 &&
+                rect.top < initialTop - 40 &&
+                performance.now() - started >= 340
+              : attrMatch &&
+                visibility === 'hidden' &&
+                rect.top >= footerRect.top - 1 &&
+                rect.top > initialTop + 40 &&
+                performance.now() - started >= 200;
+            if (settled) {
+              const minTop = Math.min(...tops);
+              const maxTop = Math.max(...tops);
+              const interpolated = tops.some((t) => t > minTop + 4 && t < maxTop - 4);
+              return { settled, interpolated, horizontalShifted, initialTop, finalTop: rect.top, footerTop: footerRect.top, height: rect.height };
+            }
+          }
+          const finalRect = disclosure.getBoundingClientRect();
+          return {
+            settled: false,
+            interpolated: false,
+            horizontalShifted,
+            initialTop,
+            finalTop: finalRect.top,
+            footerTop: footer.getBoundingClientRect().top,
+            visibility: getComputedStyle(disclosure).visibility,
+          };
+        })()`);
+        if (!result.settled || !result.interpolated || result.horizontalShifted) {
+          throw new Error(`AI drawer ${expanded ? "expand" : "collapse"} failed: ${JSON.stringify(result)}`);
+        }
+      };
+
+      await toggleAiAndObserve(true);
+      await clickButtonByText("直观类比", true);
+      await waitFor(() => review.evalJson(`document.body.innerText.includes('测试类比内容') &&
+        !document.body.innerText.includes('仅供参考')`), {
+        timeoutMs: 3_000, label: "expanded AI disclosure shows the selected perspective without disclaimer",
+      });
+      // 点击半窗外部正文区应自动平滑收起 AI 半窗
+      await review.evalJson(`(() => {
+        const scroller = document.querySelector('[data-detail-scroll="true"]');
+        scroller?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        return true;
+      })()`);
+      await waitFor(() => review.evalJson(`(() => {
+        const footer = document.querySelector('footer.qb-detail-footer');
+        const trigger = footer?.querySelector('button[data-ai-trigger="ready"]');
+        const disclosure = document.querySelector('[data-ai-disclosure="true"]');
+        return trigger?.getAttribute('aria-expanded') === 'false' &&
+          disclosure?.getAttribute('data-expanded') === 'false' &&
+          getComputedStyle(disclosure).visibility === 'hidden';
+      })()`), { timeoutMs: 2_500, label: "clicking outside the AI drawer collapses it cleanly" });
+      await toggleAiAndObserve(true);
+      await toggleAiAndObserve(false);
     };
     const verifySourceOnlyContext = () => waitFor(
       () => review.evalJson(`(() => {
@@ -712,6 +1060,7 @@ async function run() {
       { timeoutMs: 3_000, label: "source-only detail uses the quote card and a source link" },
     );
     for (const record of readyRecords) {
+      if (record.imagePath) await verifyImageClip(record.text, false);
       await verifyRecordSwitch(record);
       if (record.modules) await verifyAiDisclosure();
       if (record.sourceTitle) {
@@ -779,7 +1128,20 @@ async function run() {
       timeoutMs: 1_000, label: "mark-as-read undo disappears after fading",
     });
 
-    await clickButtonByText("全部记录");
+    const recordsFirstFrame = await review.evalJson(`(async () => {
+      const nav = document.querySelector('[aria-label="主视图切换"]');
+      [...nav.querySelectorAll('button')].find((button) => button.textContent.includes('全部记录')).click();
+      for (let frame = 0; frame < 30; frame++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (!document.querySelector('.qb-search-box input')) continue;
+        const active = document.querySelector('.qb-record-item[data-active="true"]');
+        const bodies = document.querySelectorAll('textarea[aria-label="记录正文"]');
+        const notes = document.querySelectorAll('textarea[aria-label="Markdown 批注"]');
+        return bodies.length === 1 && notes.length === 1 && active?.textContent.includes(bodies[0].value);
+      }
+      return false;
+    })()`);
+    if (!recordsFirstFrame) throw new Error("Records view should show the selected row and its detail in the same frame");
     await waitFor(
       () =>
         review.evalJson(
@@ -788,11 +1150,34 @@ async function run() {
       { timeoutMs: 3_000, label: "Records tab search bar" },
     );
     await review.screenshot("smoke_records.png");
-    for (const record of [readyRecords[1], editedThirdRecord]) await verifyRecordSwitch(record);
+    for (const record of [readyRecords[1], editedThirdRecord]) {
+      if (record.imagePath) await verifyImageClip(record.text, true);
+      await verifyRecordSwitch(record);
+    }
+    console.log("[smoke] Screenshot card keeps its first-render bounds and thumbnail on both record paths.");
     await verifyRecordSwitch(readyRecords[1]);
     await verifySourceOnlyContext();
     await verifyAiDisclosure();
     console.log("[smoke] AI disclosure verified in both record views.");
+    await clickButtonByText(failedRecordText);
+    await waitFor(
+      () => review.evalJson(`(() => {
+        const footer = document.querySelector('footer.qb-detail-footer');
+        const retry = footer?.querySelector('button[data-ai-trigger="failed"]');
+        const save = Array.from(footer?.querySelectorAll('button') ?? []).find((b) => b.innerText.trim() === '存为笔记');
+        if (!retry || !save) return false;
+        const retryStyle = getComputedStyle(retry);
+        const retryRect = retry.getBoundingClientRect();
+        const saveRect = save.getBoundingClientRect();
+        return retry.innerText.trim() === '重新整理' &&
+          retryRect.right < saveRect.left &&
+          retryStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+          retryStyle.borderTopColor === 'rgba(0, 0, 0, 0)';
+      })()`),
+      { timeoutMs: 3_000, label: "failed record shows borderless retry trigger to the left of save button" },
+    );
+    await verifyRecordSwitch(readyRecords[1]);
+    console.log("[smoke] Failed record footer layout verified.");
     // 标题下的只读标签仍可筛选，编辑在独立浮层内完成。
     await waitFor(
       () => review.evalJson(`Boolean(document.querySelector('button[data-topic-tag="心流"]')) &&
@@ -926,7 +1311,8 @@ async function run() {
     const isRestoredRecordVisible = () => review.evalJson(`
       document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
       document.querySelector('textarea[aria-label="Markdown 批注"]')?.value === ${JSON.stringify(deletedRecordNote)} &&
-      Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('恢复到待批阅'))
+      Boolean(document.querySelector('button[aria-label="恢复到待批阅"]')) &&
+      Boolean(document.querySelector('button[aria-label="复制 Markdown"]'))
     `);
     const verifyRestoredRecord = async (label) => {
       await waitFor(() => review.evalJson(`document.body.innerText.includes(${JSON.stringify(deletedRecordText)})`), {
@@ -936,7 +1322,14 @@ async function run() {
       await waitFor(isRestoredRecordVisible, { timeoutMs: 3_000, label: `${label} with its original status and note` });
     };
     const deleteRecord = async () => {
-      await clickButtonByText("删除", true);
+      const clickedDelete = await review.evalJson(`(() => {
+        const btn = document.querySelector('button[aria-label="删除"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      if (!clickedDelete) throw new Error("Delete icon button not found in records footer");
+      await sleep(180);
       await clickButtonByText("确认删除", true);
       await waitFor(
         () => review.evalJson(`!document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
@@ -960,21 +1353,46 @@ async function run() {
     );
     console.log("[smoke] Delete undo verified through the button and Ctrl+Z. Both undo prompts fade out at expiry.");
 
-    await clickButtonByText("设置");
-    for (const [navLabel, heading] of [
-      ["AI 模型配置", "AI 模型配置"],
-      ["语音输入", "语音输入"],
-      ["捕获与提醒", "捕获与提醒节奏"],
-      ["笔记与隐私", "笔记导出与隐私保护"],
-      ["快捷键引导", "快捷键与操作引导"],
-      ["统计与诊断", "使用统计与后台诊断"],
+    // 验证设置浮层：打开不销毁底层阅读现场、Esc 优先关闭设置浮层
+    await review.evalJson(`document.querySelector('button[aria-label="设置"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[role="dialog"][aria-label="设置"]')) &&
+        Boolean(document.querySelector('.qb-search-box input'))`),
+      { timeoutMs: 3_000, label: "settings modal opens without destroying underlying records view" },
+    );
+    await review.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    }))`);
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('[role="dialog"][aria-label="设置"]') &&
+        Boolean(document.querySelector('.qb-search-box input'))`),
+      { timeoutMs: 3_000, label: "Escape closes settings modal without closing main window" },
+    );
+
+    await review.evalJson(`document.querySelector('button[aria-label="设置"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[role="dialog"][aria-label="设置"]'))`),
+      { timeoutMs: 3_000, label: "reopen settings modal" },
+    );
+
+    for (const [navLabel, subtitle] of [
+      ["常规与记录", "设置界面外观、快捷呼出、提醒时间以及隐私保护"],
+      ["AI 与语音", "配置用于后台整理的 AI 模型、直接问 AI 网页以及语音输入"],
+      ["笔记导出", "设置「存为笔记」的本地保存位置与文件格式"],
+      ["快捷键", "常用按键速查，不切窗口就能快速记下和回看想法"],
+      ["使用统计", "所有记录与统计仅保存在本机，绝不上传第三方"],
     ]) {
-      await clickButtonByText(navLabel);
+      await clickButtonByText(navLabel, true);
       await waitFor(
-        () => review.evalJson(`document.body.innerText.includes(${JSON.stringify(heading)})`),
+        () => review.evalJson(`document.querySelector('[role="dialog"][aria-label="设置"]')?.innerText.includes(${JSON.stringify(subtitle)})`),
         { timeoutMs: 3_000, label: `Settings section ${navLabel}` },
       );
-      if (navLabel === "AI 模型配置") {
+      if (navLabel === "AI 与语音") {
+        await clickButtonByText("自定义接口地址");
+        await waitFor(
+          () => review.evalJson(`Boolean(document.querySelector('input[aria-label="接口地址 (Base URL)"]'))`),
+          { timeoutMs: 3_000, label: "expand custom LLM endpoint fields" },
+        );
         const select = async (id, value) => {
           await review.evalJson(`(() => {
             const element = document.getElementById(${JSON.stringify(id)});
@@ -983,8 +1401,9 @@ async function run() {
           })()`);
         };
         const readModelFields = () => review.evalJson(`({
-          baseUrl: document.querySelector('input[placeholder="https://api.deepseek.com/v1"]').value,
-          model: document.querySelector('input[placeholder="例如 deepseek-flash"]').value,
+          baseUrl: document.querySelector('input[aria-label="接口地址 (Base URL)"]').value,
+          model: document.querySelector('input[aria-label="模型名称 / ID"]').value,
+          dirty: Boolean(document.querySelector('[aria-label="未保存的设置更改"]')),
         })`);
         const before = await readModelFields();
         await select("model-company", "anthropic");
@@ -1000,6 +1419,10 @@ async function run() {
               && fields.baseUrl === "https://openrouter.ai/api/v1";
           },
           { timeoutMs: 3_000, label: "Anthropic model maps to the OpenRouter access route" },
+        );
+        await waitFor(
+          () => review.evalJson(`Boolean(document.querySelector('[aria-label="未保存的设置更改"]'))`),
+          { timeoutMs: 3_000, label: "floating dirty save bar appears after editing model" },
         );
 
         await select("model-company", "deepseek");
@@ -1023,36 +1446,104 @@ async function run() {
           },
           { timeoutMs: 3_000, label: "model access route populates the correct endpoint and ID" },
         );
+
+        await clickButtonByText("去配置", true);
+        await waitFor(
+          () => review.evalJson(`Boolean(document.querySelector('input[aria-label="讯飞 APPID"]'))`),
+          { timeoutMs: 3_000, label: "voice config expands inside AI & Voice" },
+        );
+        await clickButtonByText("收起", true);
+
         await review.screenshot("smoke_settings_ai.png");
-        await clickButtonByText("全部记录");
-        await clickButtonByText("设置");
+        await review.evalJson(`document.querySelector('button[aria-label="关闭设置"]').click()`);
+        await waitFor(
+          () => review.evalJson(`!document.querySelector('[role="dialog"][aria-label="设置"]')`),
+          { timeoutMs: 3_000, label: "settings modal closes on close button" },
+        );
+        await review.evalJson(`document.querySelector('button[aria-label="设置"]').click()`);
+        await clickButtonByText("AI 与语音", true);
+        await clickButtonByText("自定义接口地址");
+        await waitFor(
+          () => review.evalJson(`Boolean(document.querySelector('input[aria-label="接口地址 (Base URL)"]'))`),
+          { timeoutMs: 3_000, label: "re-expand custom LLM endpoint fields" },
+        );
         await waitFor(
           async () => {
             const fields = await readModelFields();
-            return fields.model === before.model && fields.baseUrl === before.baseUrl;
+            return fields.model === before.model && fields.baseUrl === before.baseUrl
+              && !fields.dirty;
           },
           { timeoutMs: 3_000, label: "unsaved model selection does not replace the saved model" },
         );
-        console.log("[smoke] Company grouping, model de-duplication and access routes verified.");
+        console.log("[smoke] Company grouping, model de-duplication, access routes and dirty bar verified.");
+      }
+      if (navLabel === "快捷键") {
+        const sharedStyle = await review.evalJson(`(() => {
+          const key = document.querySelector('.qb-shortcut-row kbd');
+          const gestures = [...document.querySelectorAll('.qb-shortcut-row > span.qb-shortcut-cap')];
+          const reference = getComputedStyle(key);
+          return gestures.length === 2 && gestures.every((gesture) => {
+            const style = getComputedStyle(gesture);
+            return ['height', 'borderRadius', 'border', 'color', 'backgroundColor', 'boxShadow']
+              .every((property) => reference[property] === style[property]);
+          });
+        })()`);
+        if (!sharedStyle) throw new Error("Mouse and tray shortcuts should share the keyboard cap styling");
+        await review.screenshot("smoke_settings_shortcuts.png");
       }
     }
     console.log("[smoke] All main tabs & 5 settings sections verified.");
 
-    await clickButtonByText("捕获与提醒");
+    await clickButtonByText("常规与记录", true);
     await waitFor(
-      () => review.evalJson(`document.querySelector('input[name="revealMode"]:checked')?.value === 'fixedWindow'
+      () => review.evalJson(`document.querySelector('button[data-reveal-mode="fixedWindow"]')?.getAttribute('data-active') === 'true'
         && document.querySelectorAll('input[type="time"]').length === 4`),
       { timeoutMs: 3_000, label: "default fixed reminder controls" },
     );
-    await review.evalJson(`document.querySelector('input[value="afterCapture"]').click()`);
+
+    // 验证外观主题切换即时生效且不触发脏态
+    const switchedTogether = await review.evalJson(`(async () => {
+      const root = document.documentElement;
+      const dialog = document.querySelector('[role="dialog"]');
+      const nav = document.querySelector('[aria-label="主视图切换"]');
+      document.querySelector('button[data-theme-option="dark"]').click();
+      for (let frame = 0; frame < 30; frame++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (root.dataset.theme !== 'dark') continue;
+        return [root, dialog, dialog.querySelector('aside'), nav].map((node) => getComputedStyle(node).backgroundColor)
+          .join('|') === 'rgb(26, 27, 30)|rgb(26, 27, 30)|rgb(24, 25, 28)|rgb(37, 39, 44)';
+      }
+      return false;
+    })()`);
+    if (!switchedTogether) throw new Error("The first dark frame should update the canvas, modal, sidebar and navigation together");
     await waitFor(
-      () => review.evalJson(`document.querySelector('select')?.value === '5'
-        && !document.querySelector('input[type="time"]')`),
-      { timeoutMs: 3_000, label: "five-hour delayed reminder controls" },
+      () => review.evalJson(`document.documentElement.dataset.theme === 'dark'
+        && !document.querySelector('[aria-label="未保存的设置更改"]')`),
+      { timeoutMs: 3_000, label: "theme switch applies immediately without triggering dirty save bar" },
+    );
+    await waitFor(
+      async () => (await Promise.all([edge, capture].map((session) =>
+        session.evalJson(`document.documentElement.dataset.theme === 'dark'`),
+      ))).every(Boolean),
+      { timeoutMs: 3_000, label: "dark theme reaches both prewarmed desktop windows" },
+    );
+    await review.evalJson(`document.querySelector('button[data-theme-option="light"]').click()`);
+    await waitFor(
+      () => review.evalJson(`document.documentElement.dataset.theme === 'light'
+        && !document.querySelector('[aria-label="未保存的设置更改"]')`),
+      { timeoutMs: 3_000, label: "theme switch back to light without dirty bar" },
+    );
+
+    await review.evalJson(`document.querySelector('button[data-reveal-mode="afterCapture"]').click()`);
+    await waitFor(
+      () => review.evalJson(`document.querySelector('select[aria-label="延迟小时数"]')?.value === '5'
+        && !document.querySelector('input[type="time"]')
+        && Boolean(document.querySelector('[aria-label="未保存的设置更改"]'))`),
+      { timeoutMs: 3_000, label: "five-hour delayed reminder controls with floating dirty save bar" },
     );
     await review.screenshot("smoke_settings_reminder.png");
     await review.evalJson(`(() => {
-      const selection = document.querySelector('select');
+      const selection = document.querySelector('select[aria-label="延迟小时数"]');
       selection.value = '8';
       selection.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
@@ -1060,11 +1551,25 @@ async function run() {
     await waitFor(
       async () => {
         const settings = await review.evalJson(`window.__TAURI_INTERNALS__.invoke('get_settings')`);
-        return settings.revealMode === "afterCapture" && settings.revealDelayHours === 8;
+        return settings.revealMode === "afterCapture" && settings.revealDelayHours === 8
+          && await review.evalJson(`!document.querySelector('[aria-label="未保存的设置更改"]')`);
       },
       { timeoutMs: 3_000, label: "delayed reminder persisted via IPC" },
     );
-    console.log("[smoke] Reminder mode switching and persistence verified.");
+
+    // 验证外部入口兼容：settings_voice 自动展开语音配置，telemetry 定位使用统计
+    await review.evalJson(`window.__TAURI_INTERNALS__.invoke('open_review_window', { initialTab: 'settings_voice' })`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[role="dialog"][aria-label="设置"]'))
+        && Boolean(document.querySelector('input[aria-label="讯飞 APPID"]'))`),
+      { timeoutMs: 3_000, label: "settings_voice route opens AI & Voice and expands voice config" },
+    );
+    await review.evalJson(`window.__TAURI_INTERNALS__.invoke('open_review_window', { initialTab: 'telemetry' })`);
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[role="dialog"][aria-label="设置"]')?.innerText.includes('全部数据仅保存在本机')`),
+      { timeoutMs: 3_000, label: "telemetry route opens Usage Stats section" },
+    );
+    console.log("[smoke] Reminder mode switching, instant theme, persistence and legacy deep-link compatibility verified.");
 
     for (const s of sessions) {
       allErrors.push(...s.errors);
@@ -1076,7 +1581,8 @@ async function run() {
     console.log("[smoke] PASS — Release binary verified end-to-end with zero errors.");
   } finally {
     for (const s of sessions) s.close();
-    if (child.pid) {
+    compositorFixture?.kill();
+    if (child?.pid) {
       try {
         execFileSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
           stdio: "ignore",

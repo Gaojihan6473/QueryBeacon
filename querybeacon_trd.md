@@ -2,7 +2,7 @@
 
 | 属性 | 说明 |
 | :--- | :--- |
-| **当前基线版本** | `v0.2.3`（Windows 10 `19041+` / Windows 11 x64） |
+| **当前基线版本** | `v0.2.4`（Windows 10 `19041+` / Windows 11 x64） |
 | **文档定位** | 系统架构、底层实现契约、数据模型、非功能红线与发布流程的唯一技术基准 |
 | **配套文档** | 产品规格见 [querybeacon_prd.md](querybeacon_prd.md)；核心理念见 [querybeacon_philosophy.md](querybeacon_philosophy.md) |
 
@@ -90,8 +90,11 @@ flowchart TB
 
 ### 2.1 窗口生命周期、零卡顿全局触发与透明渲染
 * **启动与防主线程死锁：** Tauri 启动时先初始化 SQLite 并注册 `AppState`，进入事件循环后再创建预热 WebView（确保边缘与捕获窗首条 IPC 可读设置）。Windows WebView2 严禁在同步命令、托盘回调或 `run_on_main_thread` 中直接调用 `WebviewWindowBuilder::build()`，新建窗口一律经由 `async fn` + `tauri::async_runtime::spawn` 完成。
+* **开场与停靠交接：** `beacon-splash` 的卡片和标志共用 CSS 时间线，抵达右缘后以零起止速度收进半嵌位置。落点以 `beacon-edge` 的实际物理坐标计算，两窗共用标志路径、静默尺寸和颜色，并禁用各自的 DWM 系统显隐动画。`beacon-edge` 在隐藏时提交静默布局和主题，通过 `edge_dock_prepared` 应答。收到 `finish_splash` 后，在同一次主线程回调中经 Tauri 显示边缘窗并隐藏、关闭开场窗。可见性、鼠标穿透和禁止抢焦点统一由 Tauri/Tao 管理，确保首次悬停刷新窗口样式时沿用正确的可见状态。边缘窗绘制首帧后用常规过渡恢复实时状态。系统减少动态效果、已隐身或启动异常走直接交接或原生超时兜底。
+* **首帧与主题：** 主面板创建时根据持久化外观设置初始化原生窗口和 WebView2 的画布底色，并将主题模式传给前端首帧。`applyTheme` 在切换主题 token 的一帧内暂停局部 CSS 过渡，使同一窗口内的各区同步改色，随后恢复交互过渡。主题选择串行写入，边缘与记录窗继续由主题事件更新。
+* **主面板窗口控制与设置浮层：** `beacon-review` 创建时默认尺寸 `980×640`（最小 `720×520`）、显式开启 `resizable`/`maximizable`/`minimizable`；顶栏最小化、最大化/还原及状态读取统一经由 Rust `#[tauri::command]`（`minimize_review_window` / `toggle_maximize_review_window` / `is_review_window_maximized`）与 `beacon:review-maximized` 事件同步收口至 `src/shared/ipc.ts`，不放宽前端 `capabilities/default.json` 权限；设置页以内嵌居中浮层模态卡形式挂载在主面板之上，不新建第 4 个常驻 WebView 亦不销毁底层阅读现场。
 * **DWM 零淡底框保障：** `beacon-edge` 与 `beacon-capture` 为无边框透明窗，启动与显示前调用 `DwmSetWindowAttribute` 显式设置 `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE` 与 `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`；前端弃用 `backdrop-filter`，采用 100% 不透明实心卡片 + 预留透明阴影衰减边距，彻底消除 Windows 11 1px 系统边框与阴影裁切。
-* **边缘热区检测（弃用 `WH_MOUSE_LL`）：** 独立轻量线程以 **25Hz（40ms）** 调用 `GetCursorPos()` 结合屏幕工作区矩形判定停靠耳片热区（规避鼠标钩子掉帧与杀软误报）。光标进入时切换穿透态并提前锁定外部 `prev_hwnd`；`beacon-edge` 附加 `WS_EX_NOACTIVATE` 防抢焦点（若 WebView2 短暂夺焦则在 L1 抓取前毫秒级恢复 `prev_hwnd`，但主面板自身在前台时不强拉旧外部窗）。
+* **边缘热区检测（弃用 `WH_MOUSE_LL`）：** 独立轻量线程以 **25Hz（40ms）** 调用 `GetCursorPos()` 结合屏幕工作区矩形与实际 DPI 缩放倍率判定停靠耳片热区（规避鼠标钩子掉帧与杀软误报）。光标进入时切换穿透态并提前锁定外部 `prev_hwnd`，保活热区精准包覆探出耳片与左侧 `5px` 间距的 `24×24px` 实心轻纸墨主面板圆钮（悬停无文字气泡，点击直达主面板，拖动耳片或展开捕获窗时隐去）；`beacon-edge` 附加 `WS_EX_NOACTIVATE` 防抢焦点（若 WebView2 短暂夺焦则在 L1 抓取前毫秒级恢复 `prev_hwnd`，但主面板自身在前台时不强拉旧外部窗）。
 * **键盘双击状态机（右 `Alt`）：** `WH_KEYBOARD_LL` 回调内**零 I/O、零内存分配、零锁等待**，仅维护极简原子状态机判定连续两次 `VK_RMENU` 松开间隔 `< 300ms` 且期间无其他键按下，通过无锁 Channel 投递信号后立即 `CallNextHookEx`。
 * **托盘显隐与双态 1:1 拖拽：** 托盘右键切换「隐藏 / 显示边缘信标」直接隐去 `beacon-edge` 并暂停边缘热区（保留双击右 `Alt`）。收起态与展开态拖动均基于前端 Pointer Capture + Rust `GetCursorPos()` / `SetWindowPos()` 物理像素 1:1 原子移动，规避高 DPI 漂移与 Aero Snap 误最大化；展开态靠近右缘 `48px` 时磁吸联动并持久化 `edge_anchor_y_ratio`。
 * **草稿暂存、空闲收回与焦点归还：** `beacon-capture` 预热驻留；失焦或连续 10 秒无动作（拖拽/录音/提交期暂停）时收起并在内存暂存未发草稿 3 分钟；`Esc` / 提交 / 逃生舱清空草稿，播放 `165ms` 收回动效后隐藏并同步调用 `SetForegroundWindow(prev_hwnd)` 归还焦点。
@@ -114,6 +117,8 @@ flowchart TB
 
 ### 2.4 主面板编辑、标签与状态一致性
 * **切换隔离与自动保存：** 待批阅与全部记录均以记录 `id` 作为详情组件 React `key`，切换时旧详情提交本条草稿。正文（`save_beacon_text`）与批注（`save_user_note`）共用 650ms 防抖串行自动保存（IME 组字期暂停）；导出、补词重算或关闭主面板前等待已提交保存落盘。
+* **切换与刷新首帧：** 记录列表在渲染时解析有效选中项及详情，提交画面前重置详情滚动位置。数据刷新保留上次成功结果，只有最新请求才替换画面；主面板首屏与设置浮层的加载提示延迟 `180ms` 出现，避免本地快速返回时闪现加载文案。设置浮层使用一层淡入，分组切换从各分组顶部显示。
+* **截图详情首帧：** 现场贴条依据记录的 `imagePath` 首帧预留 `108×64` 缩略图位置，并从同一元数据推导现场类型和来源标题。WebView2 解码成功后只更新占位框内的图片，忽略已经切离的记录请求。主面板内存最多缓存最近三张小图的 data URL，单项最多 524,288 个字符，用于切回记录时直接显示。
 * **Markdown 实时预览：** 单一原生 `textarea` 保持整篇选区/撤销/IME 体验，通过镜像行高定位当前行显示源码，其余行由 React 渲染安全 Markdown 子集（HTML 与图片语法按纯文本显示，HTTP(S) 链接仅在点击时经 IPC 打开）。
 * **标签治理：** `save_beacon_tags` 执行清洗归一化（去前导 `#`、去重、单条限长 20 字、用户上限 8 个、AI 上限 4 个）并写入 `beacons.custom_tags_json`；查询以 `COALESCE(b.custom_tags_json, a.topic_tags_json)` 输出；标签浮层经 React Portal 挂载至根层并自适应上下翻转，搜索芯片命中时播放 `qbSearchFlash` 淡琥珀描边提示。
 * **删除 5 秒事务撤销：** `delete_beacon` 在单事务内快照主记录与全部 `beacon_analyses` 版本至内存并级联删除，5 秒内 `undo_delete_beacon` 原 ID 事务恢复（原为 `processing` 则回置 `queued` 并唤醒 Worker）；撤销提示到期前 `240ms` 启动透明度渐隐。
@@ -243,7 +248,7 @@ stateDiagram-v2
 3. **透明可剥离：** 自动捕获的上下文在提交前全部以胶囊明示并支持一键剔除，支持敏感进程与标题黑名单。
 
 ### 4.3 本地指标自观测
-收口于「设置 → 统计与诊断」（数据仅存本地 `telemetry_events`）：展示平均捕获耗时 / P95 呼出延迟、L1 与画面捕获成功率、逃生舱占比（`> 30%` 警戒）、跑偏丢弃率、有效沉淀转化率及累计 Token 估算。
+收口于居中设置浮层「使用统计 → 运行诊断」（数据仅存本地 `telemetry_events`）：展示平均记录用时、窗口响应速度（P95 呼出延迟）、附带选区比例、直接问 AI 比例（`> 30%` 警戒）、AI 理解有误率、存为笔记比例及累计 Token 估算。
 
 ---
 
@@ -253,13 +258,14 @@ stateDiagram-v2
 * **安装包构建：** 向 GitHub 同步且应用代码或发布配置有变更时，确认远端目标分支包含本次提交，对齐 Git 标签、应用版本和安装包文件名，在 Windows 从该发布提交运行 `pnpm tauri build` 获取 x64 NSIS 安装包。
   * 若 Tauri 下载打包工具超时，通过 `gh` 获取对应版本官方 NSIS 工具和插件并核对 Tauri 源码校验值，经 `bundle.useLocalToolsDir` 复用 `src-tauri/target/.tauri/` 缓存后运行 `pnpm tauri bundle --bundles nsis`。
 * **包内校验与真机冒烟：** 从安装包提取 `querybeacon.exe`，核对 Windows 文件版本与 SHA-256 与本次 Release 一致；设置 `QB_SMOKE_EXE` 后在 Windows 交互桌面运行 `pnpm test:smoke`（隔离数据目录启动真实 Release，经 WebView2 CDP 断言无死锁、无白屏、零 Console/JS 异常，并覆盖真实 Windows 控件 L1 选区提取、预览移除及记录切换草稿回归）。
+* **开场交接验收：** 使用 `pnpm test:smoke --dock-only --dock-compositor=idle`、`lit` 或 `hovered`，在专用纯色背板上取样 Windows 合成后的右缘像素，检查交接前后轮廓宽度、底色、阴影和短暂空帧。交接后用真实鼠标移入、移出和再次移入，检查原生窗口持续可见且鼠标穿透正常切换。用例只记录取样数值和断言结果。
 * **GitHub Release 发布与复核：** 使用 `gh` 创建对应标签预发布，上传安装包与 `SHA256SUMS.txt`；先核对远端附件 SHA-256 再公开发布；发布后复核匿名下载 SHA-256 与 [README.md](README.md) 下载入口。[项目发布页](https://github.com/Gaojihan6473/QueryBeacon/releases)
 
 ---
 
 ## 6. 演进技术路线（仅列尚未落地的技术增量）
 
-> `v0.1` 至 `v0.2.3` 已落地能力见第 2、3 节当前基线，此处仅规划后续增量（与 [querybeacon_prd.md](querybeacon_prd.md) 第 4 节严格对齐）。
+> `v0.1` 至 `v0.2.4` 已落地能力见第 2、3 节当前基线，此处仅规划后续增量（与 [querybeacon_prd.md](querybeacon_prd.md) 第 4 节严格对齐）。
 
 ### 6.1 `v0.2` 下阶段工程重心（`L4` 轻转场 + `L3-a` 画面显影）
 * **`L4` 同批碎片轻收口与一键转场（第一优先）：** 在主面板支持连续记录多选与手动触发轻汇总命令（复用既有 `LlmClient` 与原话/选区/截图上下文，绝不引入后台录音转写），按模板生成忠于用户原话的追问清单、待确认项或结构化上下文包，一键写入剪贴板并支持事务批量置为 `archived`。
@@ -273,7 +279,7 @@ stateDiagram-v2
 
 ---
 
-## 7. 实际代码目录结构（对齐 `v0.2.3` 仓库）
+## 7. 实际代码目录结构（对齐 `v0.2.4` 仓库）
 
 ```text
 QueryBeacon/
@@ -318,6 +324,6 @@ QueryBeacon/
         ├── SplashWindow.tsx        # 开场引导窗
         ├── EdgeWindow.tsx          # 右缘停靠耳片与微光提示
         ├── CaptureWindow.tsx       # 悬浮捕获气泡、上下文胶囊与语音录音
-        ├── ReviewWindow.tsx        # 主面板三段式容器
-        └── review/                 # 待批阅、全部记录、详情、批注编辑、设置与预设
+        ├── ReviewWindow.tsx        # 主面板二段式顶栏容器、窗口控制与设置浮层
+        └── review/                 # 待批阅、全部记录、详情、批注编辑、居中设置浮层与预设
 ```

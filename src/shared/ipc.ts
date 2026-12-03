@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -95,6 +96,16 @@ export const ipc = {
     invoke<void>("open_review_window", { initialTab: initialTab ?? null }),
 
   closeReviewWindow: (): Promise<void> => invoke<void>("close_review_window"),
+
+  minimizeReviewWindow: (): Promise<void> => invoke<void>("minimize_review_window"),
+
+  toggleMaximizeReviewWindow: (): Promise<boolean> =>
+    invoke<boolean>("toggle_maximize_review_window"),
+
+  isReviewWindowMaximized: (): Promise<boolean> =>
+    invoke<boolean>("is_review_window_maximized"),
+
+  getAppVersion: (): Promise<string> => getVersion(),
 
   triggerCaptureTest: (): Promise<void> => invoke<void>("trigger_capture_test"),
 
@@ -214,6 +225,11 @@ export const ipc = {
 
   finishSplash: (): Promise<void> => invoke<void>("finish_splash"),
 
+  edgeDockPrepared: (): Promise<boolean> => invoke<boolean>("edge_dock_prepared"),
+
+  onEdgeDocked: (handler: (settleFirst: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>("beacon:edge-docked", (event) => handler(event.payload)),
+
   onCaptureOpened: (
     handler: (opened: CaptureOpenedPayload) => void,
   ): Promise<UnlistenFn> =>
@@ -235,6 +251,9 @@ export const ipc = {
 
   onReviewSwitchTab: (handler: (tab: ReviewTab) => void): Promise<UnlistenFn> =>
     listen<ReviewTab>("beacon:review-tab", (e) => handler(e.payload)),
+
+  onReviewMaximizedChanged: (handler: (maximized: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>("beacon:review-maximized", (e) => handler(e.payload)),
 
   onDataChanged: (handler: () => void): Promise<UnlistenFn> =>
     listen<void>("beacon:data-changed", () => handler()),

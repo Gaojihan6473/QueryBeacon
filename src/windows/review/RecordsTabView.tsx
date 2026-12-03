@@ -1,31 +1,35 @@
 import {
-  ArrowUpRight,
   Bookmark,
   Check,
   Copy,
   Download,
   FolderOpen,
   Hash,
+  Image as ImageIcon,
   Inbox,
-  Loader2,
-  RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
+  StickyNote,
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BeaconRecordItem, BeaconStatus } from "../../shared/types";
 import {
   computeTagStats,
-  formatShortTime,
-  formatSourceName,
+  formatClockTime,
+  formatDateGroupLabel,
+  formatListSourceName,
   formatRecordAsMarkdown,
+  formatSourceName,
+  getDateGroupKey,
   getPrimaryQuestionTitle,
   STATUS_META,
   type TagSaveUndoInfo,
 } from "./helpers";
+import { AiClueDrawer } from "./AiClueDrawer";
+import { ActionIconButton, DetailActionBar, type DetailAiTriggerState } from "./DetailActionBar";
 import { QuestionDetailContent } from "./QuestionDetailContent";
 import { StatusBadge, StatusDot } from "./StatusBadge";
 
@@ -42,6 +46,7 @@ type FilterKey =
 interface RecordsTabViewProps {
   records: BeaconRecordItem[];
   loading: boolean;
+  showLoadingHint: boolean;
   needsApiKey: boolean;
   escapeTargetName: string;
   onExportRecord: (id: number) => Promise<void>;
@@ -72,6 +77,7 @@ function matchesFilter(status: BeaconStatus, filter: FilterKey): boolean {
 export function RecordsTabView({
   records,
   loading,
+  showLoadingHint,
   needsApiKey,
   escapeTargetName,
   onExportRecord,
@@ -104,13 +110,16 @@ export function RecordsTabView({
   );
   const [editedTextId, setEditedTextId] = useState<number | null>(null);
   const [modulesExpanded, setModulesExpanded] = useState(false);
+  const [drawerInset, setDrawerInset] = useState(0);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [searchFlashing, setSearchFlashing] = useState(false);
   const searchBoxContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const detailScrollRef = useRef<HTMLDivElement | null>(null);
   const searchFlashTimerRef = useRef<number | null>(null);
+  const aiPanelId = useId();
 
   const triggerSearchFlash = useCallback(() => {
     if (searchFlashTimerRef.current !== null) {
@@ -273,27 +282,40 @@ export function RecordsTabView({
     [filter, matchedByContent],
   );
 
+  const groupedFiltered = useMemo(() => {
+    const groups: { key: string; label: string; items: BeaconRecordItem[] }[] = [];
+    for (const rec of filtered) {
+      const key = getDateGroupKey(rec.createdAt);
+      const last = groups[groups.length - 1];
+      if (last && last.key === key) {
+        last.items.push(rec);
+      } else {
+        groups.push({
+          key,
+          label: formatDateGroupLabel(rec.createdAt),
+          items: [rec],
+        });
+      }
+    }
+    return groups;
+  }, [filtered]);
+
   const editedSelection = selectedId !== null && selectedId === editedTextId
     ? records.find((record) => record.id === selectedId && matchesFilter(record.status, filter))
     : undefined;
 
-  useEffect(() => {
-    if (editedSelection) return;
-    if (filtered.length === 0) {
-      setSelectedId(null);
-      return;
-    }
-    if (selectedId === null || !filtered.some((r) => r.id === selectedId)) {
-      setSelectedId(filtered[0].id);
-    }
-  }, [editedSelection, filtered, selectedId]);
+  const selected = editedSelection ?? filtered.find((r) => r.id === selectedId) ?? filtered[0];
+  const activeId = selected?.id ?? null;
 
   useEffect(() => {
+    setSelectedId(activeId);
+  }, [activeId]);
+
+  useLayoutEffect(() => {
     setConfirmDeleteId(null);
     setModulesExpanded(false);
-  }, [selectedId]);
-
-  const selected = editedSelection ?? filtered.find((r) => r.id === selectedId) ?? null;
+    if (detailScrollRef.current) detailScrollRef.current.scrollTop = 0;
+  }, [activeId]);
 
   // 常驻高频状态；“整理中 / 整理失败 / 已自动归档”按需出现，平时为 0 时不制造视觉噪音
   const filterChips = useMemo(() => {
@@ -341,6 +363,9 @@ export function RecordsTabView({
   };
 
   if (loading && records.length === 0) {
+    if (!showLoadingHint) {
+      return <div className="h-full" />;
+    }
     return (
       <div
         className="flex h-full items-center justify-center text-[13px]"
@@ -683,9 +708,9 @@ export function RecordsTabView({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* 左侧记录列表：以用户原文为绝对视觉主角，收敛为清爽 2 层 */}
+          {/* 左侧记录列表：轻语时间轴，按日轻分组 + 无框语义状态 + 墨色深浅层次 */}
           <aside
-            className="flex w-[272px] shrink-0 flex-col overflow-y-auto p-2"
+            className="flex w-[272px] shrink-0 flex-col overflow-y-auto px-2.5 py-2.5"
             style={{ borderRight: "1px solid var(--border-hairline)" }}
           >
             {filtered.length === 0 ? (
@@ -696,56 +721,117 @@ export function RecordsTabView({
                 当前筛选条件下没有匹配的记录
               </div>
             ) : (
-              <div className="flex flex-col gap-1">
-                {filtered.map((rec) => {
-                  const active = rec.id === selectedId;
-                  const primaryTitle = getPrimaryQuestionTitle(
-                    rec.rawInput,
-                    rec.restoredQuestion,
-                    rec.contextText,
-                    Boolean(rec.imagePath),
-                  );
-                  const sourceName = formatSourceName(rec.sourceTitle, rec.sourceApp);
-                  return (
-                    <button
-                      key={rec.id}
-                      type="button"
-                      onClick={() => {
-                        setEditedTextId(null);
-                        setSelectedId(rec.id);
-                      }}
-                      className="qb-transition relative flex w-full cursor-pointer flex-col gap-1.5 rounded-[9px] border-0 px-3 py-2.5 text-left"
-                      style={{
-                        backgroundColor: active ? "var(--bg-subtle)" : "transparent",
-                      }}
-                    >
-                      {active && (
-                        <span
-                          className="pointer-events-none absolute top-2.5 bottom-2.5 left-0 w-[3px] rounded-r-full"
-                          style={{ backgroundColor: "var(--text-primary)" }}
-                        />
-                      )}
-                      <div
-                        className="line-clamp-2 text-[13.5px] font-medium leading-[1.45]"
-                        style={{ color: "var(--text-primary)" }}
+              <div className="flex flex-col gap-3.5">
+                {groupedFiltered.map((group) => (
+                  <div key={group.key} className="flex flex-col gap-0.5">
+                    <div className="flex items-center gap-2 px-2 pb-1">
+                      <span
+                        className="text-[10.5px] font-medium tracking-[0.02em]"
+                        style={{ color: "var(--text-faint)" }}
                       >
-                        {primaryTitle}
-                      </div>
-                      <div
-                        className="flex items-center justify-between gap-2 text-[11px]"
-                        style={{ color: "var(--text-muted)" }}
-                      >
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <StatusBadge status={rec.status} variant="compact" />
-                          <span className="truncate">{sourceName}</span>
-                        </div>
-                        <span className="qb-mono shrink-0 text-[10.5px] opacity-85">
-                          {formatShortTime(rec.createdAt)}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
+                        {group.label}
+                      </span>
+                      <span
+                        className="h-[1px] flex-1"
+                        style={{ backgroundColor: "var(--border-hairline-soft)" }}
+                      />
+                    </div>
+
+                    {group.items.map((rec) => {
+                      const active = rec.id === activeId;
+                      const primaryTitle = getPrimaryQuestionTitle(
+                        rec.rawInput,
+                        rec.restoredQuestion,
+                        rec.contextText,
+                        Boolean(rec.imagePath),
+                      );
+                      const listSource = formatListSourceName(rec.sourceTitle, rec.sourceApp);
+                      const fullSource = formatSourceName(rec.sourceTitle, rec.sourceApp);
+                      const statusMeta = STATUS_META[rec.status] ?? STATUS_META.archived;
+                      const isMutedRecord = Boolean(statusMeta.hollowDot);
+                      const spineColor = isMutedRecord ? "var(--text-primary)" : statusMeta.dot;
+                      const hasNote = Boolean(rec.userNote?.trim());
+                      const hasImage = Boolean(rec.imagePath);
+
+                      return (
+                        <button
+                          key={rec.id}
+                          type="button"
+                          data-active={active ? "true" : undefined}
+                          onClick={() => {
+                            setEditedTextId(null);
+                            setSelectedId(rec.id);
+                          }}
+                          className="qb-record-item relative flex w-full cursor-pointer flex-col gap-2 rounded-[9px] border-0 px-3 py-2.5 text-left"
+                        >
+                          {active && (
+                            <span
+                              className="pointer-events-none absolute top-2.5 bottom-2.5 left-0 w-[2.5px] rounded-r-full"
+                              style={{ backgroundColor: spineColor }}
+                            />
+                          )}
+                          <div
+                            className="line-clamp-2 text-[13.5px] leading-[1.48]"
+                            style={{
+                              color:
+                                active || !isMutedRecord
+                                  ? "var(--text-primary)"
+                                  : "var(--text-archived-title)",
+                              fontWeight: active ? 550 : isMutedRecord ? 450 : 500,
+                            }}
+                          >
+                            {primaryTitle}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <StatusBadge status={rec.status} variant="compact" />
+                              {listSource && (
+                                <>
+                                  <span aria-hidden="true" style={{ color: "var(--text-faint)" }}>
+                                    ·
+                                  </span>
+                                  <span
+                                    className="truncate"
+                                    title={fullSource}
+                                    style={{ color: "var(--text-muted)" }}
+                                  >
+                                    {listSource}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                            <div
+                              className="flex shrink-0 items-center gap-1.5"
+                              style={{ color: "var(--text-faint)" }}
+                            >
+                              {hasImage && (
+                                <span
+                                  className="inline-flex items-center opacity-80"
+                                  title="含现场画面"
+                                  aria-label="含现场画面"
+                                >
+                                  <ImageIcon size={11} />
+                                </span>
+                              )}
+                              {hasNote && (
+                                <span
+                                  className="inline-flex items-center opacity-80"
+                                  title="已写批注"
+                                  aria-label="已写批注"
+                                >
+                                  <StickyNote size={11} />
+                                </span>
+                              )}
+                              <span className="qb-mono text-[10.5px]">
+                                {formatClockTime(rec.createdAt)}
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
               </div>
             )}
           </aside>
@@ -754,260 +840,84 @@ export function RecordsTabView({
           <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
             {selected ? (
               <>
-                <div className="flex-1 overflow-y-auto">
-                  <div className="flex min-h-full flex-col px-8 pt-7 pb-8">
-                    <QuestionDetailContent
-                    key={selected.id}
-                    recordKey={selected.id}
-                    rawInput={selected.rawInput}
-                    onSaveBeaconText={(id, text) => {
-                      setEditedTextId(id);
-                      return onSaveBeaconText(id, text);
-                    }}
-                    userNote={selected.userNote}
-                    restoredQuestion={selected.restoredQuestion}
-                    hookSentence={selected.hookSentence}
-                    coreInsights={selected.coreInsights}
-                    modules={selected.modules}
-                    topicTags={selected.topicTags}
-                    availableTags={tagStats.all}
-                    contextText={selected.contextText}
-                    imagePath={selected.imagePath}
-                    sourceApp={selected.sourceApp}
-                    sourceTitle={selected.sourceTitle}
-                    sourceAnchor={selected.sourceAnchor}
-                    createdAt={selected.createdAt}
-                    modulesExpanded={modulesExpanded}
-                    onToggleModules={() => setModulesExpanded((v) => !v)}
-                    onOpenAnchor={(anchor) => void onOpenAnchor(anchor)}
-                    activeTags={selectedTags}
-                    onClickTag={handleClickTag}
-                    onSaveUserNote={(note) => onSaveUserNote(selected.id, note)}
-                    onSaveTags={(tags, undoInfo) =>
-                      onSaveBeaconTags(selected.id, tags, undoInfo)
-                    }
-                    onReanalyzeWithHint={
-                      selected.hookSentence
-                        ? (hint) => onReanalyzeWithHint(selected.id, hint)
-                        : undefined
-                    }
-                    metaPrefix={<StatusBadge status={selected.status} variant="quiet" />}
-                    emptyNotice={
-                      selected.status === "failed" ||
-                      selected.status === "escalated" ||
-                      selected.status === "queued" ||
-                      selected.status === "processing" ? (
-                        <div
-                          className="rounded-[10px] px-4 py-3 text-[13px] leading-[1.6]"
-                          style={{
-                            backgroundColor: "var(--bg-subtle)",
-                            color: "var(--text-secondary)",
-                          }}
-                        >
-                          {selected.status === "failed"
-                            ? "这条记录的 AI 整理失败了。你可以点击下方「重新整理」，或先去「设置 → AI 模型配置」测试接口连接。"
-                            : selected.status === "escalated"
-                              ? "这条记录当时直接按 Shift+Enter 去问了 AI，未在后台生成离线线索。如需补充 AI 线索，可点击下方「加入整理」。"
-                              : "后台正在整理这条问题，完成后会自动生成核心线索与拓展视角。"}
-                        </div>
-                      ) : needsApiKey ? (
-                        <button
-                          type="button"
-                          onClick={onGoSettings}
-                          className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90"
-                          style={{
-                            backgroundColor: "var(--bg-subtle)",
-                            color: "var(--text-secondary)",
-                            border: "1px solid var(--border-hairline)",
-                          }}
-                        >
-                          <span
-                            className="inline-block h-1.5 w-1.5 shrink-0 rounded-full opacity-55"
-                            style={{ backgroundColor: "var(--text-muted)" }}
-                          />
-                          <span>当前未启用 AI 线索</span>
-                          <span
-                            className="font-medium"
-                            style={{ color: "var(--accent-beacon)" }}
-                          >
-                            去设置开启 →
-                          </span>
-                        </button>
-                      ) : selected.status === "ready" ? (
-                        !selected.rawInput.trim() &&
-                        !selected.contextText?.trim() &&
-                        Boolean(selected.imagePath) ? (
-                          <button
-                            type="button"
-                            onClick={onGoSettings}
-                            className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90"
-                            style={{
-                              backgroundColor: "var(--bg-subtle)",
-                              color: "var(--text-secondary)",
-                              border: "1px solid var(--border-hairline)",
-                            }}
-                          >
-                            <span
-                              className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                              style={{ backgroundColor: "var(--accent-beacon)" }}
-                            />
-                            <span>纯图记录需视觉模型分析（切换模型后自动补算）</span>
-                            <span
-                              className="font-medium"
-                              style={{ color: "var(--accent-beacon)" }}
-                            >
-                              检查模型设置 →
-                            </span>
-                          </button>
-                        ) : (
-                          <span
-                            className="inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]"
-                            style={{
-                              backgroundColor: "var(--bg-subtle)",
-                              color: "var(--text-secondary)",
-                              border: "1px solid var(--border-hairline)",
-                            }}
-                          >
-                            <Loader2
-                              size={12}
-                              className="shrink-0 animate-spin"
-                              style={{ color: "var(--accent-beacon)" }}
-                            />
-                            <span>正在为这条记录生成 AI 辅助线索…</span>
-                          </span>
-                        )
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busyId === selected.id}
-                          onClick={() => void runAction(selected.id, () => onRetryRecord(selected.id))}
-                          className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90 disabled:cursor-default disabled:opacity-50"
-                          style={{
-                            backgroundColor: "var(--bg-subtle)",
-                            color: "var(--text-secondary)",
-                            border: "1px solid var(--border-hairline)",
-                          }}
-                        >
-                          <Sparkles size={12} style={{ color: "var(--accent-beacon)" }} />
-                          <span>未生成 AI 线索</span>
-                          <span
-                            className="font-medium"
-                            style={{ color: "var(--accent-beacon)" }}
-                          >
-                            生成 AI 辅助线索
-                          </span>
-                        </button>
-                      )
-                    }
-                  />
+                <div className="relative min-h-0 flex-1 overflow-hidden">
+                  <div
+                    ref={detailScrollRef}
+                    data-detail-scroll="true"
+                    className="h-full overflow-y-auto"
+                    style={drawerInset > 0 ? { paddingBottom: drawerInset } : undefined}
+                  >
+                    <div className="flex min-h-full flex-col px-8 pt-7 pb-5">
+                      <QuestionDetailContent
+                        key={selected.id}
+                        recordKey={selected.id}
+                        rawInput={selected.rawInput}
+                        onSaveBeaconText={(id, text) => {
+                          setEditedTextId(id);
+                          return onSaveBeaconText(id, text);
+                        }}
+                        userNote={selected.userNote}
+                        restoredQuestion={selected.restoredQuestion}
+                        topicTags={selected.topicTags}
+                        availableTags={tagStats.all}
+                        contextText={selected.contextText}
+                        imagePath={selected.imagePath}
+                        sourceApp={selected.sourceApp}
+                        sourceTitle={selected.sourceTitle}
+                        sourceAnchor={selected.sourceAnchor}
+                        onOpenAnchor={(anchor) => void onOpenAnchor(anchor)}
+                        activeTags={selectedTags}
+                        onClickTag={handleClickTag}
+                        onSaveUserNote={(note) => onSaveUserNote(selected.id, note)}
+                        onSaveTags={(tags, undoInfo) =>
+                          onSaveBeaconTags(selected.id, tags, undoInfo)
+                        }
+                        metaPrefix={<StatusBadge status={selected.status} variant="quiet" />}
+                      />
+                    </div>
                   </div>
+
+                  {selected.hookSentence && (
+                    <AiClueDrawer
+                      key={selected.id}
+                      id={aiPanelId}
+                      expanded={modulesExpanded}
+                      rawInput={selected.rawInput}
+                      restoredQuestion={selected.restoredQuestion}
+                      hookSentence={selected.hookSentence}
+                      coreInsights={selected.coreInsights}
+                      modules={selected.modules}
+                      onHeightChange={setDrawerInset}
+                      onRequestClose={() => setModulesExpanded(false)}
+                      onReanalyzeWithHint={(hint) => onReanalyzeWithHint(selected.id, hint)}
+                      onEscapeToAi={() =>
+                        void runAction(selected.id, () => onEscapeRecord(selected.id))
+                      }
+                      escapeTargetName={escapeTargetName}
+                    />
+                  )}
                 </div>
 
-                {/* 底部主次分明操作栏：左侧决策动作，右侧轻量工具 */}
-                <div
-                  className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-6 py-3 text-[12px]"
-                  style={{ borderTop: "1px solid var(--border-hairline)" }}
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(selected.status === "failed" ||
-                      (selected.status === "escalated" && !needsApiKey)) && (
-                      <button
-                        type="button"
-                        disabled={busyId === selected.id}
-                        onClick={() => void runAction(selected.id, () => onRetryRecord(selected.id))}
-                        className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[7px] border-0 px-3 py-1.5 font-medium"
-                        style={{ backgroundColor: "var(--accent-beacon)", color: "#fff" }}
-                      >
-                        <RefreshCw size={12} />
-                        <span>{selected.status === "failed" ? "重新整理" : "加入整理"}</span>
-                      </button>
-                    )}
+                {/* 底部 C1 融合无外框纸面底栏：左极简图标排（删除·恢复·复制），右无框 AI 轻钮 | 终态决策 */}
+                {(() => {
+                  const isBusy = busyId === selected.id;
+                  const showRestore =
+                    selected.status === "archived" || selected.status === "expired";
+                  const isReady = selected.status === "ready";
+                  const isExported = selected.status === "exported";
+                  const isPendingAi =
+                    selected.status === "queued" || selected.status === "processing";
+                  const isImageOnlyWithoutText =
+                    !selected.rawInput.trim() &&
+                    !selected.contextText?.trim() &&
+                    Boolean(selected.imagePath);
 
-                    {selected.status !== "exported" &&
-                      selected.status !== "queued" &&
-                      selected.status !== "processing" && (
-                      <button
-                        type="button"
-                        disabled={busyId === selected.id}
-                        onClick={() => void runAction(selected.id, () => onExportRecord(selected.id))}
-                        className="qb-btn-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] px-3 py-1.5 font-medium"
-                      >
-                        <Bookmark size={12} />
-                        <span>存为笔记</span>
-                      </button>
-                    )}
-
-                    {selected.status === "exported" && (
-                      <button
-                        type="button"
-                        disabled={busyId === selected.id}
-                        onClick={() => void runAction(selected.id, () => onExportRecord(selected.id))}
-                        className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[7px] border-0 px-3 py-1.5 font-medium"
-                        style={{ backgroundColor: "var(--bg-subtle)", color: "var(--text-primary)" }}
-                      >
-                        <Download size={12} />
-                        <span>重新导出 MD</span>
-                      </button>
-                    )}
-
-                    {(selected.status === "archived" || selected.status === "expired") && (
-                      <button
-                        type="button"
-                        disabled={busyId === selected.id}
-                        onClick={() =>
-                          void runAction(selected.id, () => onRestoreToReady(selected.id))
-                        }
-                        className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[7px] border-0 px-3 py-1.5 font-medium"
-                        style={{ backgroundColor: "var(--bg-subtle)", color: "var(--text-primary)" }}
-                      >
-                        <RotateCcw size={12} />
-                        <span>恢复到待批阅</span>
-                      </button>
-                    )}
-
-                    {selected.status === "ready" && (
-                      <button
-                        type="button"
-                        disabled={busyId === selected.id}
-                        onClick={() =>
-                          void runAction(selected.id, () => onArchiveRecord(selected.id))
-                        }
-                        className="qb-btn-secondary inline-flex cursor-pointer items-center gap-1 rounded-[7px] px-3 py-1.5 font-medium"
-                      >
-                        <span>标为已阅</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={busyId === selected.id}
-                      onClick={() => void runAction(selected.id, () => onEscapeRecord(selected.id))}
-                      title={`携带上下文，在 ${escapeTargetName} 中继续追问`}
-                      className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[7px] border-0 px-2.5 py-1.5 font-medium"
-                      style={{ backgroundColor: "var(--bg-subtle)", color: "var(--text-secondary)" }}
-                    >
-                      <ArrowUpRight size={13} />
-                      <span>去问 AI</span>
-                    </button>
-                  </div>
-
-                  {/* 右侧轻量工具按钮：复制 + 二次确认删除 */}
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy(selected)}
-                      className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-2 py-1.5 font-medium hover:opacity-80"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      {copiedId === selected.id ? <Check size={12} /> : <Copy size={12} />}
-                      <span>{copiedId === selected.id ? "已复制" : "复制"}</span>
-                    </button>
-
-                    {confirmDeleteId === selected.id ? (
-                      <div className="flex items-center gap-1">
+                  const leftControls =
+                    confirmDeleteId === selected.id ? (
+                      <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={busyId === selected.id}
+                          disabled={isBusy}
                           onClick={() =>
                             void runAction(selected.id, () => onDeleteRecord(selected.id))
                           }
@@ -1019,29 +929,144 @@ export function RecordsTabView({
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="qb-transition cursor-pointer rounded-[7px] border-0 px-2 py-1.5 text-[12px]"
-                          style={{
-                            backgroundColor: "var(--bg-subtle)",
-                            color: "var(--text-secondary)",
-                          }}
+                          className="qb-btn-ghost-muted cursor-pointer rounded-[7px] px-2 py-1.5 text-[12px] font-medium"
                         >
                           取消
                         </button>
                       </div>
                     ) : (
+                      <div className="-ml-1.5 flex items-center gap-1">
+                        <ActionIconButton
+                          label="删除"
+                          tooltip="删除记录（5 秒内可撤销）"
+                          tooltipAlign="left"
+                          tone="danger"
+                          disabled={isBusy}
+                          onClick={() => setConfirmDeleteId(selected.id)}
+                        >
+                          <Trash2 size={13.5} />
+                        </ActionIconButton>
+
+                        {showRestore && (
+                          <ActionIconButton
+                            label="恢复到待批阅"
+                            tooltip="恢复到待批阅"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void runAction(selected.id, () => onRestoreToReady(selected.id))
+                            }
+                          >
+                            <RotateCcw size={13.5} />
+                          </ActionIconButton>
+                        )}
+
+                        <ActionIconButton
+                          label="复制 Markdown"
+                          tooltip={copiedId === selected.id ? "已复制" : "复制 Markdown"}
+                          active={copiedId === selected.id}
+                          onClick={() => void handleCopy(selected)}
+                        >
+                          {copiedId === selected.id ? (
+                            <Check size={13.5} />
+                          ) : (
+                            <Copy size={13.5} />
+                          )}
+                        </ActionIconButton>
+                      </div>
+                    );
+
+                  const aiTrigger: DetailAiTriggerState =
+                    selected.status === "failed"
+                      ? {
+                          kind: "failed",
+                          disabled: isBusy,
+                          onRetry: () =>
+                            void runAction(selected.id, () => onRetryRecord(selected.id)),
+                        }
+                      : isPendingAi
+                        ? { kind: "loading" }
+                        : selected.hookSentence
+                          ? {
+                              kind: "ready",
+                              expanded: modulesExpanded,
+                              onToggle: () => setModulesExpanded((v) => !v),
+                              controlsId: aiPanelId,
+                            }
+                          : selected.status === "escalated"
+                            ? needsApiKey
+                              ? { kind: "needs_api_key", onOpenSettings: onGoSettings }
+                              : {
+                                  kind: "generate",
+                                  tooltip: "当时直接去问了 AI，点击补充离线 AI 线索",
+                                  disabled: isBusy,
+                                  onClick: () =>
+                                    void runAction(selected.id, () => onRetryRecord(selected.id)),
+                                }
+                            : needsApiKey
+                              ? { kind: "needs_api_key", onOpenSettings: onGoSettings }
+                              : selected.status === "ready"
+                                ? isImageOnlyWithoutText
+                                  ? { kind: "needs_vision", onOpenSettings: onGoSettings }
+                                  : { kind: "loading" }
+                                : {
+                                    kind: "generate",
+                                    tooltip: "暂未生成 AI 线索，点击立即生成",
+                                    disabled: isBusy,
+                                    onClick: () =>
+                                      void runAction(selected.id, () => onRetryRecord(selected.id)),
+                                  };
+
+                  let rightControls = null;
+                  if (isReady) {
+                    rightControls = (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void runAction(selected.id, () => onArchiveRecord(selected.id))
+                          }
+                          className="qb-btn-paper inline-flex h-[32px] min-w-[68px] cursor-pointer items-center justify-center rounded-[8px] px-3.5 text-[12px] font-medium"
+                        >
+                          <span>标为已阅</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void runAction(selected.id, () => onExportRecord(selected.id))
+                          }
+                          className="qb-btn-primary inline-flex h-[32px] cursor-pointer items-center justify-center gap-1.5 rounded-[8px] px-3.5 text-[12px] font-medium"
+                        >
+                          <Bookmark size={12.5} />
+                          <span>存为笔记</span>
+                        </button>
+                      </>
+                    );
+                  } else if (!isPendingAi) {
+                    rightControls = (
                       <button
                         type="button"
-                        title="删除记录，5 秒内可撤销"
-                        onClick={() => setConfirmDeleteId(selected.id)}
-                        className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-2 py-1.5 hover:opacity-80"
-                        style={{ color: "var(--text-muted)" }}
+                        disabled={isBusy}
+                        onClick={() =>
+                          void runAction(selected.id, () => onExportRecord(selected.id))
+                        }
+                        className="qb-btn-paper inline-flex h-[32px] cursor-pointer items-center justify-center gap-1.5 rounded-[8px] px-3.5 text-[12px] font-medium"
                       >
-                        <Trash2 size={13} />
-                        <span>删除</span>
+                        {isExported ? <Download size={12.5} /> : <Bookmark size={12.5} />}
+                        <span>{isExported ? "重新导出" : "存为笔记"}</span>
                       </button>
-                    )}
-                  </div>
-                </div>
+                    );
+                  }
+
+                  return (
+                    <DetailActionBar
+                      left={leftControls}
+                      aiTrigger={aiTrigger}
+                      right={rightControls}
+                    />
+                  );
+                })()}
               </>
             ) : (
               <div

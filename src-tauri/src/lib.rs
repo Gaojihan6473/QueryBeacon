@@ -27,7 +27,9 @@ use tauri::{
 };
 use tokio::sync::Notify;
 
+static SPLASH_HANDOFF_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SPLASH_HANDOFF_DONE: AtomicBool = AtomicBool::new(false);
+static EDGE_DOCK_PREPARED: Notify = Notify::const_new();
 static CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct CaptureRequest;
@@ -57,6 +59,7 @@ pub(crate) fn position_edge_window(app: &AppHandle) {
     let ratio = edge_probe::get_edge_anchor_y_ratio();
     if let Some(work) = window_chrome::primary_work_area_px() {
         let scale = win.scale_factor().unwrap_or(1.0);
+        edge_probe::set_edge_scale_factor(scale);
         let win_w = (EDGE_WIN_LOGICAL_W * scale).round() as i32;
         let win_h = (EDGE_WIN_LOGICAL_H * scale).round() as i32;
         let anchor_y = work.top + (work.height() as f64 * ratio).round() as i32;
@@ -69,6 +72,7 @@ pub(crate) fn position_edge_window(app: &AppHandle) {
 
     if let Ok(Some(monitor)) = win.primary_monitor() {
         let scale = monitor.scale_factor();
+        edge_probe::set_edge_scale_factor(scale);
         let size = monitor.size();
         let pos = monitor.position();
         let logical_w = size.width as f64 / scale;
@@ -281,7 +285,6 @@ pub(crate) fn apply_edge_visibility(app: &AppHandle, hidden: bool) {
     } else {
         position_edge_window(app);
         window_chrome::strip_transparent_window_frame(&edge_win);
-        window_chrome::apply_no_activate_style(&edge_win);
         let _ = edge_win.set_ignore_cursor_events(true);
         let _ = edge_win.show();
     }
@@ -423,21 +426,20 @@ fn acquire_single_instance() -> Option<()> {
 
 fn compute_edge_anchor_y_in_work_area(app: &AppHandle) -> f64 {
     let ratio = edge_probe::get_edge_anchor_y_ratio();
-    if let Some(work) = window_chrome::primary_work_area_px() {
-        let scale = app
-            .get_webview_window("beacon-edge")
-            .and_then(|w| w.scale_factor().ok())
-            .unwrap_or(1.0);
-        let win_h = (EDGE_WIN_LOGICAL_H * scale).round() as i32;
-        let anchor_y = work.top + (work.height() as f64 * ratio).round() as i32;
-        let edge_y = (anchor_y - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top));
-        let center_y = edge_y + win_h / 2;
-        return ((center_y - work.top) as f64 / work.height() as f64).clamp(0.05, 0.95);
+    let edge_rect = app
+        .get_webview_window("beacon-edge")
+        .and_then(|window| window_chrome::get_window_rect_px(&window));
+    if let (Some(work), Some(edge)) = (window_chrome::primary_work_area_px(), edge_rect) {
+        let center_y = f64::from(edge.y) + f64::from(edge.height) / 2.0;
+        return ((center_y - f64::from(work.top)) / f64::from(work.height())).clamp(0.0, 1.0);
     }
-    ratio.clamp(0.05, 0.95)
+    ratio.clamp(0.0, 1.0)
 }
 
 fn spawn_splash_window(app: &AppHandle) -> bool {
+    if edge_probe::EDGE_HIDDEN.load(Ordering::Acquire) {
+        return false;
+    }
     let target_y_ratio = compute_edge_anchor_y_in_work_area(app);
     let url = format!("index.html?window=splash&anchorY={target_y_ratio:.5}");
 
@@ -457,6 +459,7 @@ fn spawn_splash_window(app: &AppHandle) -> bool {
     };
 
     window_chrome::strip_transparent_window_frame(&win);
+    window_chrome::disable_window_transitions(&win);
     let _ = win.set_ignore_cursor_events(true);
 
     if let Some(work) = window_chrome::primary_work_area_px() {
@@ -478,7 +481,7 @@ fn spawn_splash_window(app: &AppHandle) -> bool {
 }
 
 pub(crate) fn reveal_splash_window(app: &AppHandle) {
-    if SPLASH_HANDOFF_DONE.load(Ordering::Acquire) {
+    if SPLASH_HANDOFF_REQUESTED.load(Ordering::Acquire) {
         return;
     }
     if let Some(win) = app.get_webview_window("beacon-splash") {
@@ -488,45 +491,60 @@ pub(crate) fn reveal_splash_window(app: &AppHandle) {
     }
 }
 
+pub(crate) fn mark_edge_dock_prepared() -> bool {
+    let completed = SPLASH_HANDOFF_DONE.load(Ordering::Acquire);
+    EDGE_DOCK_PREPARED.notify_one();
+    completed
+}
+
 pub(crate) fn complete_splash_handoff(app: &AppHandle) {
-    if SPLASH_HANDOFF_DONE.swap(true, Ordering::AcqRel) {
+    if SPLASH_HANDOFF_REQUESTED.swap(true, Ordering::AcqRel) {
         return;
     }
 
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let hidden = edge_probe::EDGE_HIDDEN.load(Ordering::Acquire);
-        if hidden {
-            apply_edge_visibility(&handle, true);
-        } else {
-            position_edge_window(&handle);
-            if let Some(edge_win) = handle.get_webview_window("beacon-edge") {
-                window_chrome::strip_transparent_window_frame(&edge_win);
-                window_chrome::apply_no_activate_style(&edge_win);
-                let _ = edge_win.show();
+    tauri::async_runtime::spawn(async move {
+        // Keep the final pose briefly if the destination WebView is still starting.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            EDGE_DOCK_PREPARED.notified(),
+        )
+        .await;
+        let display_app = handle.clone();
+        let _ = handle.run_on_main_thread(move || show_dock_after_splash(display_app));
+    });
+}
+
+fn show_dock_after_splash(app: AppHandle) {
+    let splash = app.get_webview_window("beacon-splash");
+    let edge = app.get_webview_window("beacon-edge");
+    let intro_was_visible = splash
+        .as_ref()
+        .is_some_and(|win| win.is_visible().unwrap_or(false));
+    let hidden = edge_probe::EDGE_HIDDEN.load(Ordering::Acquire);
+    if hidden {
+        apply_edge_visibility(&app, true);
+    } else if let Some(edge_win) = &edge {
+        // Let Tao record visibility before hover changes rebuild the native window styles.
+        let _ = edge_win.show();
+    }
+    if let Some(splash) = splash {
+        let _ = splash.hide();
+        let _ = splash.close();
+    }
+    SPLASH_HANDOFF_DONE.store(true, Ordering::Release);
+    if let Some(edge) = edge {
+        let _ = edge.emit("beacon:edge-docked", intro_was_visible && !hidden);
+    }
+
+    // 若首次尚未配置 API Key，在开场归位右侧后再温和弹出设置引导窗
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(185)).await;
+        if let Ok(key_status) = storage::credentials::get_api_key_status() {
+            if !key_status.configured {
+                commands::open_or_focus_review(&app, ReviewTab::Settings);
             }
-            let _ = handle.emit_to("beacon-edge", "beacon:capture-flash", ());
         }
-
-        // 留出极短一帧完成真实停靠小块重绘后再销毁开场全屏窗口，保证零闪烁且零常驻内存
-        let close_app = handle.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
-            let destroy_app = close_app.clone();
-            let _ = close_app.run_on_main_thread(move || {
-                if let Some(splash) = destroy_app.get_webview_window("beacon-splash") {
-                    let _ = splash.close();
-                }
-            });
-
-            // 若首次尚未配置 API Key，在开场归位右侧后再温和弹出设置引导窗
-            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
-            if let Ok(key_status) = storage::credentials::get_api_key_status() {
-                if !key_status.configured {
-                    commands::open_or_focus_review(&close_app, ReviewTab::Settings);
-                }
-            }
-        });
     });
 }
 
@@ -602,7 +620,8 @@ pub fn run() {
             let db = &state.db;
             let handle = app.handle().clone();
             if let Some(edge_win) = handle.get_webview_window("beacon-edge") {
-                window_chrome::apply_no_activate_style(&edge_win);
+                window_chrome::disable_window_transitions(&edge_win);
+                let _ = edge_win.set_focusable(false);
                 let _ = edge_win.set_ignore_cursor_events(true);
             }
             position_edge_window(&handle);
@@ -700,6 +719,9 @@ pub fn run() {
             commands::get_edge_state,
             commands::open_review_window,
             commands::close_review_window,
+            commands::minimize_review_window,
+            commands::toggle_maximize_review_window,
+            commands::is_review_window_maximized,
             commands::trigger_capture_test,
             commands::list_ready_beacons,
             commands::list_all_records,
@@ -733,6 +755,7 @@ pub fn run() {
             commands::stop_voice_input,
             commands::splash_ready,
             commands::finish_splash,
+            commands::edge_dock_prepared,
         ])
         .build(tauri::generate_context!());
 

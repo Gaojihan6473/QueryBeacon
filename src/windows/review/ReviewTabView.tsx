@@ -1,7 +1,8 @@
 import {
   AlertTriangle,
-  ArrowUpRight,
   Bookmark,
+  Check,
+  Copy,
   FolderOpen,
   Loader2,
   PanelLeftClose,
@@ -10,9 +11,12 @@ import {
   Settings as SettingsIcon,
   Sparkles,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { AiGenerateMode, DiscardReason, ReviewCardItem } from "../../shared/types";
+import { AiClueDrawer } from "./AiClueDrawer";
+import { ActionIconButton, DetailActionBar, type DetailAiTriggerState } from "./DetailActionBar";
 import {
+  formatRecordAsMarkdown,
   formatShortTime,
   formatSourceName,
   getPrimaryQuestionTitle,
@@ -23,6 +27,7 @@ import { QuestionDetailContent } from "./QuestionDetailContent";
 
 interface ReviewTabViewProps {
   loading: boolean;
+  showLoadingHint: boolean;
   cards: ReviewCardItem[];
   availableTags: TagStat[];
   currentCard: ReviewCardItem | null;
@@ -35,6 +40,7 @@ interface ReviewTabViewProps {
   onSelectCard: (id: number) => void;
   onToggleQueueCollapsed: () => void;
   onToggleExpanded: () => void;
+  onCloseExpanded: () => void;
   busyAction: boolean;
   queuedCount: number;
   failedCount: number;
@@ -48,6 +54,7 @@ interface ReviewTabViewProps {
   onSaveBeaconTags: (tags: string[], undoInfo?: TagSaveUndoInfo) => Promise<void>;
   onReanalyzeWithHint: (hint: string) => Promise<void>;
   onEscapeCurrent: () => void;
+  onCopyMarkdown: (text: string) => Promise<void>;
   onRetryFailed: () => void;
   onOpenAnchor: (anchor: string) => void;
   onClickTag: (tag: string) => void;
@@ -58,6 +65,7 @@ interface ReviewTabViewProps {
 
 export function ReviewTabView({
   loading,
+  showLoadingHint,
   cards,
   availableTags,
   currentCard,
@@ -70,6 +78,7 @@ export function ReviewTabView({
   onSelectCard,
   onToggleQueueCollapsed,
   onToggleExpanded,
+  onCloseExpanded,
   busyAction,
   queuedCount,
   failedCount,
@@ -83,6 +92,7 @@ export function ReviewTabView({
   onSaveBeaconTags,
   onReanalyzeWithHint,
   onEscapeCurrent,
+  onCopyMarkdown,
   onRetryFailed,
   onOpenAnchor,
   onClickTag,
@@ -91,12 +101,44 @@ export function ReviewTabView({
   onClose,
 }: ReviewTabViewProps) {
   const activeItemRef = useRef<HTMLButtonElement | null>(null);
+  const detailScrollRef = useRef<HTMLDivElement | null>(null);
+  const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [drawerInset, setDrawerInset] = useState(0);
+  const copyTimerRef = useRef<number | null>(null);
+  const aiPanelId = useId();
 
-  useEffect(() => {
-    activeItemRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  useLayoutEffect(() => {
+    activeItemRef.current?.scrollIntoView({ block: "nearest", behavior: "instant" });
   }, [currentCard?.id, queueCollapsed]);
 
+  useLayoutEffect(() => {
+    if (detailScrollRef.current) detailScrollRef.current.scrollTop = 0;
+  }, [currentCard?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyCurrent = async (card: ReviewCardItem) => {
+    await onCopyMarkdown(formatRecordAsMarkdown(card));
+    setCopiedId(card.id);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedId((prev) => (prev === card.id ? null : prev));
+    }, 1500);
+  };
+
   if (loading) {
+    if (!showLoadingHint) {
+      return <div className="h-full" />;
+    }
     return (
       <div
         className="flex h-full items-center justify-center gap-2 text-[13px]"
@@ -292,192 +334,153 @@ export function ReviewTabView({
 
           {/* 右侧专注批阅区 */}
           <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <div className="flex-1 overflow-y-auto">
-              <div className="mx-auto flex min-h-full w-full max-w-[640px] flex-col px-8 pt-7 pb-8">
-                <QuestionDetailContent
+            <div className="relative min-h-0 flex-1 overflow-hidden">
+              <div
+                ref={detailScrollRef}
+                data-detail-scroll="true"
+                className="h-full overflow-y-auto"
+                style={drawerInset > 0 ? { paddingBottom: drawerInset } : undefined}
+              >
+                <div className="mx-auto flex min-h-full w-full max-w-[640px] flex-col px-8 pt-7 pb-5">
+                  <QuestionDetailContent
+                    key={currentCard.id}
+                    recordKey={currentCard.id}
+                    rawInput={currentCard.rawInput}
+                    onSaveBeaconText={onSaveBeaconText}
+                    userNote={currentCard.userNote}
+                    restoredQuestion={currentCard.restoredQuestion}
+                    topicTags={currentCard.topicTags}
+                    availableTags={availableTags}
+                    contextText={currentCard.contextText}
+                    imagePath={currentCard.imagePath}
+                    sourceApp={currentCard.sourceApp}
+                    sourceTitle={currentCard.sourceTitle}
+                    sourceAnchor={currentCard.sourceAnchor}
+                    onOpenAnchor={onOpenAnchor}
+                    onClickTag={onClickTag}
+                    onSaveUserNote={onSaveUserNote}
+                    onSaveTags={onSaveBeaconTags}
+                    metaPrefix={
+                      queueCollapsed && (
+                        <button
+                          type="button"
+                          title="展开待批队列 ( [ )"
+                          aria-label="展开待批队列"
+                          onClick={onToggleQueueCollapsed}
+                          className="qb-transition inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 py-0.5 text-[11px] font-medium hover:opacity-85"
+                          style={{
+                            backgroundColor: "var(--bg-subtle)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <PanelLeftOpen size={12} />
+                          <span>列表 ({cards.length})</span>
+                        </button>
+                      )
+                    }
+                  />
+                </div>
+              </div>
+
+              {currentCard.hookSentence && (
+                <AiClueDrawer
                   key={currentCard.id}
-                  recordKey={currentCard.id}
+                  id={aiPanelId}
+                  expanded={expanded}
+                  centered
                   rawInput={currentCard.rawInput}
-                  onSaveBeaconText={onSaveBeaconText}
-                  userNote={currentCard.userNote}
                   restoredQuestion={currentCard.restoredQuestion}
                   hookSentence={currentCard.hookSentence}
                   coreInsights={currentCard.coreInsights.slice(0, 3)}
                   modules={currentCard.modules}
-                  topicTags={currentCard.topicTags}
-                  availableTags={availableTags}
-                  contextText={currentCard.contextText}
-                  imagePath={currentCard.imagePath}
-                  sourceApp={currentCard.sourceApp}
-                  sourceTitle={currentCard.sourceTitle}
-                  sourceAnchor={currentCard.sourceAnchor}
-                  createdAt={currentCard.createdAt}
-                  modulesExpanded={expanded}
-                  onToggleModules={onToggleExpanded}
-                  showSpaceShortcut
-                  onOpenAnchor={onOpenAnchor}
-                  onClickTag={onClickTag}
-                  onSaveUserNote={onSaveUserNote}
-                  onSaveTags={onSaveBeaconTags}
-                  onReanalyzeWithHint={currentCard.hookSentence ? onReanalyzeWithHint : undefined}
-                  emptyNotice={
-                    needsApiKey ? (
-                      <button
-                        type="button"
-                        onClick={onGoSettings}
-                        className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90"
-                        style={{
-                          backgroundColor: "var(--bg-subtle)",
-                          color: "var(--text-secondary)",
-                          border: "1px solid var(--border-hairline)",
-                        }}
+                  onHeightChange={setDrawerInset}
+                  onRequestClose={onCloseExpanded}
+                  onReanalyzeWithHint={onReanalyzeWithHint}
+                  onEscapeToAi={onEscapeCurrent}
+                  escapeTargetName={escapeTargetName}
+                />
+              )}
+            </div>
+
+            {/* 底部流转操作栏（C1 融合无外框纸面底栏：左复制，右 AI 线索无框轻钮 | 终态决策） */}
+            {(() => {
+              const isImageOnlyWithoutText =
+                !currentCard.rawInput.trim() &&
+                !currentCard.contextText?.trim() &&
+                Boolean(currentCard.imagePath);
+
+              const aiTrigger: DetailAiTriggerState = currentCard.hookSentence
+                ? {
+                    kind: "ready",
+                    expanded,
+                    onToggle: onToggleExpanded,
+                    controlsId: aiPanelId,
+                  }
+                : needsApiKey
+                  ? { kind: "needs_api_key", onOpenSettings: onGoSettings }
+                  : isImageOnlyWithoutText
+                    ? { kind: "needs_vision", onOpenSettings: onGoSettings }
+                    : aiGenerateMode === "manual" || activeQueuedCount === 0
+                      ? {
+                          kind: "generate",
+                          tooltip:
+                            aiGenerateMode === "manual"
+                              ? "当前为按需模式，点击立即生成 AI 线索"
+                              : "暂未自动生成 AI 线索，点击立即生成",
+                          disabled: busyAction,
+                          onClick: onGenerateAiCurrent,
+                        }
+                      : { kind: "loading" };
+
+              return (
+                <DetailActionBar
+                  centered
+                  left={
+                    <div className="-ml-1.5 flex items-center gap-1">
+                      <ActionIconButton
+                        label="复制 Markdown"
+                        tooltip={copiedId === currentCard.id ? "已复制" : "复制 Markdown"}
+                        tooltipAlign="left"
+                        active={copiedId === currentCard.id}
+                        disabled={busyAction}
+                        onClick={() => void handleCopyCurrent(currentCard)}
                       >
-                        <span
-                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full opacity-55"
-                          style={{ backgroundColor: "var(--text-muted)" }}
-                        />
-                        <span>未配置 AI，暂以本地记录模式运行</span>
-                        <span
-                          className="font-medium"
-                          style={{ color: "var(--accent-beacon)" }}
-                        >
-                          去开启 AI 线索 →
-                        </span>
-                      </button>
-                    ) : !currentCard.rawInput.trim() &&
-                      !currentCard.contextText?.trim() &&
-                      Boolean(currentCard.imagePath) ? (
-                      <button
-                        type="button"
-                        onClick={onGoSettings}
-                        className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90"
-                        style={{
-                          backgroundColor: "var(--bg-subtle)",
-                          color: "var(--text-secondary)",
-                          border: "1px solid var(--border-hairline)",
-                        }}
-                      >
-                        <span
-                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: "var(--accent-beacon)" }}
-                        />
-                        <span>纯图记录需视觉模型分析（切换模型后自动补算）</span>
-                        <span
-                          className="font-medium"
-                          style={{ color: "var(--accent-beacon)" }}
-                        >
-                          检查模型设置 →
-                        </span>
-                      </button>
-                    ) : aiGenerateMode === "manual" || activeQueuedCount === 0 ? (
+                        {copiedId === currentCard.id ? (
+                          <Check size={13.5} />
+                        ) : (
+                          <Copy size={13.5} />
+                        )}
+                      </ActionIconButton>
+                    </div>
+                  }
+                  aiTrigger={aiTrigger}
+                  right={
+                    <>
                       <button
                         type="button"
                         disabled={busyAction}
-                        onClick={onGenerateAiCurrent}
-                        className="qb-transition inline-flex cursor-pointer items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] hover:opacity-90 disabled:cursor-default disabled:opacity-50"
-                        style={{
-                          backgroundColor: "var(--bg-subtle)",
-                          color: "var(--text-secondary)",
-                          border: "1px solid var(--border-hairline)",
-                        }}
+                        title="完成批阅，可在「全部记录」中回看或按 Ctrl+Z 撤销"
+                        onClick={() => onArchive("low_value")}
+                        className="qb-btn-paper inline-flex h-[32px] min-w-[68px] cursor-pointer items-center justify-center rounded-[8px] px-3.5 text-[12px] font-medium"
                       >
-                        <Sparkles
-                          size={12}
-                          className="shrink-0"
-                          style={{ color: "var(--accent-beacon)" }}
-                        />
-                        <span>
-                          {aiGenerateMode === "manual"
-                            ? "当前为按需模式，尚未消耗 AI 额度"
-                            : "暂未自动生成 AI 线索"}
-                        </span>
-                        <span
-                          className="font-medium"
-                          style={{ color: "var(--accent-beacon)" }}
-                        >
-                          生成 AI 线索
-                        </span>
+                        <span>标为已阅</span>
                       </button>
-                    ) : (
-                      <span
-                        className="inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]"
-                        style={{
-                          backgroundColor: "var(--bg-subtle)",
-                          color: "var(--text-secondary)",
-                          border: "1px solid var(--border-hairline)",
-                        }}
-                      >
-                        <Loader2
-                          size={12}
-                          className="shrink-0 animate-spin"
-                          style={{ color: "var(--accent-beacon)" }}
-                        />
-                        <span>正在为这条记录生成 AI 辅助线索…</span>
-                      </span>
-                    )
-                  }
-                  metaPrefix={
-                    queueCollapsed && (
+
                       <button
                         type="button"
-                        title="展开待批队列 ( [ )"
-                        aria-label="展开待批队列"
-                        onClick={onToggleQueueCollapsed}
-                        className="qb-transition inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 py-0.5 text-[11px] font-medium hover:opacity-85"
-                        style={{
-                          backgroundColor: "var(--bg-subtle)",
-                          color: "var(--text-secondary)",
-                        }}
+                        disabled={busyAction}
+                        title="写入本地 Markdown 笔记并标记为「已存笔记」"
+                        onClick={onExport}
+                        className="qb-btn-primary inline-flex h-[32px] cursor-pointer items-center justify-center gap-1.5 rounded-[8px] px-3.5 text-[12px] font-medium"
                       >
-                        <PanelLeftOpen size={12} />
-                        <span>列表 ({cards.length})</span>
+                        <Bookmark size={12.5} />
+                        <span>存为笔记</span>
                       </button>
-                    )
+                    </>
                   }
                 />
-              </div>
-            </div>
-
-            {/* 底部流转操作栏：左辅助延伸，右终态批阅决策 */}
-            <footer
-              className="flex h-[58px] shrink-0 items-center justify-between gap-2 px-6 text-[12px]"
-              style={{ borderTop: "1px solid var(--border-hairline)" }}
-            >
-              <button
-                type="button"
-                disabled={busyAction}
-                title={`携带原文、你的批注与线索，在 ${escapeTargetName} 中继续追问`}
-                onClick={onEscapeCurrent}
-                className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-[8px] border-0 bg-transparent px-2 py-1.5 font-medium hover:opacity-80"
-                style={{ color: "var(--text-muted)" }}
-              >
-                <ArrowUpRight size={13} />
-                <span>去问 AI</span>
-              </button>
-
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  title="完成批阅，可在「全部记录」中回看或按 Ctrl+Z 撤销"
-                  onClick={() => onArchive("low_value")}
-                  className="qb-btn-secondary inline-flex h-[34px] min-w-[68px] cursor-pointer items-center justify-center rounded-[8px] px-4 text-[12.5px] font-medium"
-                >
-                  <span>标为已阅</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  title="写入本地 Markdown 笔记并标记为「已存笔记」"
-                  onClick={onExport}
-                  className="qb-btn-primary inline-flex h-[34px] cursor-pointer items-center justify-center gap-1.5 rounded-[8px] px-4 text-[12.5px] font-medium"
-                >
-                  <Bookmark size={13} />
-                  <span>存为笔记</span>
-                </button>
-              </div>
-            </footer>
+              );
+            })()}
           </section>
         </div>
       ) : (

@@ -1,5 +1,12 @@
 import type { ThemeMode } from "./types";
 
+let themeTransitionFrame = 0;
+
+export function readInitialThemeMode(): ThemeMode {
+  const mode = new URLSearchParams(window.location.search).get("theme");
+  return mode === "light" || mode === "dark" ? mode : "system";
+}
+
 export function resolveEffectiveTheme(mode: ThemeMode): "light" | "dark" {
   if (mode === "light" || mode === "dark") {
     return mode;
@@ -9,7 +16,17 @@ export function resolveEffectiveTheme(mode: ThemeMode): "light" | "dark" {
 
 export function applyTheme(mode: ThemeMode): "light" | "dark" {
   const effective = resolveEffectiveTheme(mode);
-  document.documentElement.dataset.theme = effective;
+  const root = document.documentElement;
+  if (root.dataset.theme === effective) return effective;
+
+  root.classList.add("qb-theme-switch");
+  root.dataset.theme = effective;
+  window.cancelAnimationFrame(themeTransitionFrame);
+  themeTransitionFrame = window.requestAnimationFrame(() => {
+    themeTransitionFrame = window.requestAnimationFrame(() => {
+      root.classList.remove("qb-theme-switch");
+    });
+  });
   return effective;
 }
 

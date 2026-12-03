@@ -179,7 +179,7 @@ export function CaptureWindow() {
     setPhase(next);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyTheme(themeMode);
     return subscribeSystemTheme(themeMode, () => {});
   }, [themeMode]);

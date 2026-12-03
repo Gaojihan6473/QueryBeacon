@@ -6,6 +6,8 @@ use std::time::Duration;
 
 /// 停靠小块垂直中心在工作区高度中的千分比位置（默认 500 = 50%，合法范围 120..=880）。
 static EDGE_ANCHOR_Y_PERMILLE: AtomicU32 = AtomicU32::new(500);
+/// 主屏 DPI 缩放千分比（1000 = 1.0x，合法范围 1000..=4000），用于精准换算物理像素热区。
+static EDGE_SCALE_PERMILLE: AtomicU32 = AtomicU32::new(1000);
 /// 用户正在上下拖动右侧停靠小块时置 true，保持交互开启。
 pub static EDGE_DRAGGING: AtomicBool = AtomicBool::new(false);
 /// 气泡输入窗当前展开时置 true，暂停边缘悬停探测。
@@ -29,6 +31,18 @@ pub fn set_edge_anchor_y_ratio(ratio: f64) {
 
 pub fn get_edge_anchor_y_ratio() -> f64 {
     EDGE_ANCHOR_Y_PERMILLE.load(Ordering::Acquire) as f64 / 1000.0
+}
+
+pub fn set_edge_scale_factor(scale: f64) {
+    if scale.is_finite() {
+        let clamped = scale.clamp(1.0, 4.0);
+        let permille = (clamped * 1000.0).round() as u32;
+        EDGE_SCALE_PERMILLE.store(permille.clamp(1000, 4000), Ordering::Release);
+    }
+}
+
+pub fn get_edge_scale_factor() -> f64 {
+    EDGE_SCALE_PERMILLE.load(Ordering::Acquire) as f64 / 1000.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,25 +89,24 @@ pub fn spawn_edge_probe(tx: SyncSender<EdgeProbeEvent>) {
                 }
 
                 let ratio = get_edge_anchor_y_ratio();
+                let scale = get_edge_scale_factor();
                 let anchor_y = work.top + (work.height() as f64 * ratio).round() as i32;
-                let half_tab_h = 46;
+                let half_tab_h = (36.0 * scale).round() as i32;
+                let keep_half_h = (48.0 * scale).round() as i32;
                 let in_tab_y = py >= anchor_y - half_tab_h && py <= anchor_y + half_tab_h;
 
-                // 鼠标移近右侧停靠耳片即激活悬停交互，支持点击展开或上下拖动（绝不自动展开）
+                // 鼠标移近右侧停靠耳片即激活悬停交互，支持点击展开、上下拖动与左侧 24px 主面板微钮（绝不自动展开输入窗）
                 let is_revealed = EDGE_REVEALED.load(Ordering::Acquire);
-                let enter_width = if is_revealed { 38 } else { 30 };
+                let enter_width = ((if is_revealed { 36.0 } else { 28.0 }) * scale).round() as i32;
                 let in_tab_enter =
                     px >= work.right - enter_width && px <= work.right + 4 && in_tab_y;
-                // 静默悬停完整抽出 Q 徽章宽 42px，保持热区包覆防抖；开灯待阅时同步包覆左侧待阅胶囊
-                let bubble_left = if is_revealed {
-                    work.right - 240
-                } else {
-                    work.right - 50
-                };
-                let in_keep_hover = px >= bubble_left
+                // 悬停保活左界精准包覆「耳片(42/49px) + 5px 间距 + 24px 主面板圆钮 + 防抖余量」
+                let keep_width = ((if is_revealed { 96.0 } else { 88.0 }) * scale).round() as i32;
+                let keep_left = work.right - keep_width;
+                let in_keep_hover = px >= keep_left
                     && px <= work.right + 4
-                    && py >= anchor_y - (half_tab_h + 18)
-                    && py <= anchor_y + (half_tab_h + 18);
+                    && py >= anchor_y - keep_half_h
+                    && py <= anchor_y + keep_half_h;
 
                 if !hovered && in_tab_enter {
                     hovered = true;

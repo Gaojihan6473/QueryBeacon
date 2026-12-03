@@ -4,11 +4,10 @@ import {
   Moon,
   Settings as SettingsIcon,
   Sun,
-  X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ipc } from "../shared/ipc";
-import { applyTheme, subscribeSystemTheme } from "../shared/theme";
+import { applyTheme, readInitialThemeMode, resolveEffectiveTheme, subscribeSystemTheme } from "../shared/theme";
 import type {
   ApiKeyStatus,
   AppSettings,
@@ -32,7 +31,7 @@ import { RecordsTabView } from "./review/RecordsTabView";
 import { ReviewTabView } from "./review/ReviewTabView";
 import { SettingsTabView, type SettingsSection } from "./review/SettingsTabView";
 
-type ActiveTab = "review" | "records" | "settings";
+type ActiveTab = "review" | "records";
 
 interface ToastState {
   message: string;
@@ -43,15 +42,29 @@ interface ToastState {
 
 const QUEUE_COLLAPSED_STORAGE_KEY = "qb_review_queue_collapsed";
 const UNDO_TOAST_FADE_MS = 240;
+const LOADING_HINT_DELAY_MS = 180;
 
-function getInitialRouteFromUrl(): { tab: ActiveTab; settingsSection: SettingsSection } {
+function getInitialRouteFromUrl(): {
+  tab: ActiveTab;
+  settingsOpen: boolean;
+  settingsSection: SettingsSection;
+  expandVoice: boolean;
+} {
   const params = new URLSearchParams(window.location.search);
   const raw = params.get("tab");
-  if (raw === "records") return { tab: "records", settingsSection: "ai" };
-  if (raw === "settings") return { tab: "settings", settingsSection: "ai" };
-  if (raw === "settings_voice") return { tab: "settings", settingsSection: "voice" };
-  if (raw === "telemetry") return { tab: "settings", settingsSection: "stats" };
-  return { tab: "review", settingsSection: "ai" };
+  if (raw === "records") {
+    return { tab: "records", settingsOpen: false, settingsSection: "general", expandVoice: false };
+  }
+  if (raw === "settings") {
+    return { tab: "review", settingsOpen: true, settingsSection: "general", expandVoice: false };
+  }
+  if (raw === "settings_voice") {
+    return { tab: "review", settingsOpen: true, settingsSection: "ai", expandVoice: true };
+  }
+  if (raw === "telemetry") {
+    return { tab: "review", settingsOpen: true, settingsSection: "stats", expandVoice: false };
+  }
+  return { tab: "review", settingsOpen: false, settingsSection: "general", expandVoice: false };
 }
 
 function readInitialQueueCollapsed(): boolean {
@@ -105,21 +118,36 @@ function BrandLogo({ size = 22 }: { size?: number }) {
 export function ReviewWindow() {
   const initialRoute = useMemo(() => getInitialRouteFromUrl(), []);
   const [tab, setTab] = useState<ActiveTab>(initialRoute.tab);
+  const [settingsOpen, setSettingsOpen] = useState(initialRoute.settingsOpen);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
     initialRoute.settingsSection,
   );
+  const [autoExpandVoice, setAutoExpandVoice] = useState(initialRoute.expandVoice);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [appVersion, setAppVersion] = useState("0.2.3");
   const [pendingTagSearch, setPendingTagSearch] = useState<{
     tag: string;
     recordId?: number;
   } | null>(null);
   const consumePendingTagSearch = useCallback(() => setPendingTagSearch(null), []);
 
+  const openSettingsModal = useCallback((section: SettingsSection, expandVoice = false) => {
+    setSettingsSection(section);
+    setAutoExpandVoice(expandVoice);
+    setSettingsOpen(true);
+  }, []);
+
+  const closeSettingsModal = useCallback(() => {
+    setSettingsOpen(false);
+    setAutoExpandVoice(false);
+  }, []);
+
   const [cards, setCards] = useState<ReviewCardItem[]>([]);
   const [selectedReviewId, setSelectedReviewId] = useState<number | null>(null);
   const [queueCollapsed, setQueueCollapsed] = useState<boolean>(readInitialQueueCollapsed);
   const [records, setRecords] = useState<BeaconRecordItem[]>([]);
-  const [loadingCards, setLoadingCards] = useState(true);
-  const [loadingRecords, setLoadingRecords] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [showLoadingHint, setShowLoadingHint] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
   const [sessionTotal, setSessionTotal] = useState(0);
@@ -147,13 +175,17 @@ export function ReviewWindow() {
     apiSecretConfigured: false,
     apiSecretMaskedTail: null,
   });
-  const [themeMode, setThemeMode] = useState<ThemeMode>("system");
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
+  const [systemTheme, setSystemTheme] = useState(() => resolveEffectiveTheme("system"));
 
   const toastTimerRef = useRef<number | null>(null);
   const deleteActionPending = useRef(false);
   const refreshSequence = useRef(0);
   const pendingRecordSaves = useRef(new Map<number, Promise<void>>());
   const tagUndoRef = useRef<{ beaconId: number; tags: string[] } | null>(null);
+  const settingsRef = useRef<AppSettings | null>(null);
+  const pendingThemeSave = useRef(Promise.resolve());
+  settingsRef.current = settings;
 
   const showToast = useCallback(
     (
@@ -179,12 +211,8 @@ export function ReviewWindow() {
   );
 
   const refreshData = useCallback(
-    async (silent = false) => {
+    async () => {
       const sequence = ++refreshSequence.current;
-      if (!silent) {
-        setLoadingCards(true);
-        setLoadingRecords(true);
-      }
       try {
         const [readyList, allList, summary] = await Promise.all([
           ipc.listReadyBeacons(),
@@ -197,12 +225,9 @@ export function ReviewWindow() {
         setTelemetry(summary);
         setSessionTotal((prev) => (prev === 0 ? readyList.length : prev));
       } catch (err) {
-        showToast(`读取记录失败：${String(err)}`);
+        if (sequence === refreshSequence.current) showToast(`读取记录失败：${String(err)}`);
       } finally {
-        if (!silent) {
-          setLoadingCards(false);
-          setLoadingRecords(false);
-        }
+        if (sequence === refreshSequence.current) setLoading(false);
       }
     },
     [showToast],
@@ -224,31 +249,45 @@ export function ReviewWindow() {
     }
   }, [showToast]);
 
-  useEffect(() => {
-    applyTheme(themeMode);
-    return subscribeSystemTheme(themeMode, () => {});
+  useLayoutEffect(() => {
+    const effective = applyTheme(themeMode);
+    if (themeMode === "system") setSystemTheme(effective);
+    return subscribeSystemTheme(themeMode, setSystemTheme);
   }, [themeMode]);
 
+  const isInitialLoading = loading || settings === null;
   useEffect(() => {
-    void refreshData(false);
+    if (!isInitialLoading) {
+      setShowLoadingHint(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowLoadingHint(true), LOADING_HINT_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [isInitialLoading]);
+
+  useEffect(() => {
+    void refreshData();
     void loadSettings();
+    void ipc.isReviewWindowMaximized().then(setIsMaximized).catch(() => {});
+    void ipc.getAppVersion().then(setAppVersion).catch(() => {});
 
     const unlistenPromises = [
       ipc.onReviewSwitchTab((nextTab: ReviewTab) => {
         if (nextTab === "telemetry") {
-          setSettingsSection("stats");
-          setTab("settings");
+          openSettingsModal("stats", false);
         } else if (nextTab === "settings_voice") {
-          setSettingsSection("voice");
-          setTab("settings");
+          openSettingsModal("ai", true);
+        } else if (nextTab === "settings") {
+          openSettingsModal("general", false);
         } else {
+          closeSettingsModal();
           setTab(nextTab);
         }
       }),
+      ipc.onReviewMaximizedChanged((maximized) => setIsMaximized(maximized)),
       ipc.onDataChanged(() => {
-        void refreshData(true);
+        void refreshData();
       }),
-      ipc.onThemeChanged((nextTheme) => setThemeMode(nextTheme)),
     ];
 
     return () => {
@@ -257,7 +296,7 @@ export function ReviewWindow() {
       }
       void Promise.all(unlistenPromises).then((fns) => fns.forEach((fn) => fn()));
     };
-  }, [loadSettings, refreshData]);
+  }, [closeSettingsModal, loadSettings, openSettingsModal, refreshData]);
 
   // 保持待批阅当前选中项合法，列表变动时不丢失位置
   useEffect(() => {
@@ -307,6 +346,14 @@ export function ReviewWindow() {
     [showToast],
   );
 
+  const handleCopyMarkdown = useCallback(
+    async (text: string) => {
+      await ipc.copyTextToClipboard(text);
+      showToast("已复制 Markdown 内容到剪贴板");
+    },
+    [showToast],
+  );
+
   const handleEscapeById = useCallback(
     async (id: number) => {
       try {
@@ -352,7 +399,7 @@ export function ReviewWindow() {
       setLastUndoTarget(null);
       setSelectedReviewId(restoreId);
       setExpanded(false);
-      await refreshData(true);
+      await refreshData();
       showToast("已撤销，回到待批阅");
     } catch (err) {
       showToast(`撤销失败：${String(err)}`);
@@ -396,7 +443,7 @@ export function ReviewWindow() {
         const rawInput = await ipc.saveBeaconText(beaconId, text);
         setCards((prev) => prev.map((card) => (card.id === beaconId ? { ...card, rawInput } : card)));
         setRecords((prev) => prev.map((record) => (record.id === beaconId ? { ...record, rawInput } : record)));
-        void refreshData(true);
+        void refreshData();
       } catch (err) {
         showToast(`保存正文失败：${String(err)}`);
         throw err;
@@ -464,7 +511,7 @@ export function ReviewWindow() {
       const durationMs = await ipc.deleteBeacon(id);
       setToast(null);
       setDeleteUndo({ id, expiresAt: performance.now() + durationMs });
-      await refreshData(true);
+      await refreshData();
     } catch (err) {
       showToast(`删除失败：${String(err)}`);
     } finally {
@@ -478,7 +525,7 @@ export function ReviewWindow() {
     try {
       await ipc.undoDeleteBeacon(deleteUndo.id);
       setDeleteUndo(null);
-      await refreshData(true);
+      await refreshData();
       showToast("已撤销删除");
     } catch (err) {
       showToast(`撤销删除失败：${String(err)}`);
@@ -501,7 +548,7 @@ export function ReviewWindow() {
         if (fromReview) {
           removeCardAndAdvance(beaconId);
         }
-        await refreshData(true);
+        await refreshData();
         showToast("已按你的补充重新整理，完成后会自动回到「待批阅」");
       } catch (err) {
         showToast(`重新整理失败：${String(err)}`);
@@ -552,7 +599,7 @@ export function ReviewWindow() {
               setLastUndoTarget(null);
               setSelectedReviewId(targetId);
               setExpanded(false);
-              void refreshData(true);
+              void refreshData();
               showToast("已撤销，回到待批阅");
             });
           },
@@ -569,6 +616,13 @@ export function ReviewWindow() {
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (settingsOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeSettingsModal();
+        }
+        return;
+      }
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") {
         if (e.key === "Escape") {
@@ -627,6 +681,7 @@ export function ReviewWindow() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     cards,
+    closeSettingsModal,
     currentCard,
     currentIndex,
     deleteUndo,
@@ -637,27 +692,41 @@ export function ReviewWindow() {
     handleUndoDelete,
     handleUndoLastReview,
     lastUndoTarget,
+    settingsOpen,
     tab,
   ]);
+
+  const handleChangeTheme = useCallback(
+    async (next: ThemeMode) => {
+      setThemeMode(next);
+      const current = settingsRef.current;
+      if (current) {
+        const updated = { ...current, theme: next };
+        setSettings(updated);
+        settingsRef.current = updated;
+        pendingThemeSave.current = pendingThemeSave.current
+          .then(() => ipc.saveSettings(updated))
+          .catch((err) => showToast(`切换外观失败：${String(err)}`));
+        await pendingThemeSave.current;
+      }
+    },
+    [showToast],
+  );
 
   const cycleTheme = async () => {
     const order: ThemeMode[] = ["light", "dark", "system"];
     const next = order[(order.indexOf(themeMode) + 1) % order.length];
-    setThemeMode(next);
-    if (settings) {
-      const updated = { ...settings, theme: next };
-      setSettings(updated);
-      await ipc.saveSettings(updated);
-    }
+    await handleChangeTheme(next);
   };
 
   const handleSaveAllSettings = async (
     nextSettings: AppSettings,
     newApiKey: string,
     voiceSecrets: { apiKey: string; apiSecret: string },
-  ) => {
+  ): Promise<boolean> => {
     try {
-      const payload: AppSettings = { ...nextSettings, theme: themeMode };
+      await pendingThemeSave.current;
+      const payload: AppSettings = { ...nextSettings, theme: settingsRef.current?.theme ?? themeMode };
       await ipc.saveSettings(payload);
       setSettings(payload);
       let savedSecret = false;
@@ -678,8 +747,10 @@ export function ReviewWindow() {
         }
       }
       showToast(savedSecret ? "设置与密钥已保存并加密托管" : "设置已保存");
+      return true;
     } catch (err) {
       showToast(`保存失败：${String(err)}`);
+      return false;
     }
   };
 
@@ -698,7 +769,7 @@ export function ReviewWindow() {
 
   const handleRetryFailed = async () => {
     const count = await ipc.retryFailedBeacons();
-    await refreshData(true);
+    await refreshData();
     showToast(count > 0 ? `已将 ${count} 条失败记录重新加入整理队列` : "暂无失败记录");
   };
 
@@ -756,18 +827,34 @@ export function ReviewWindow() {
       badge: records.length > 0 ? String(records.length) : undefined,
       icon: Archive,
     },
-    { key: "settings", label: "设置", icon: SettingsIcon },
   ];
+
+  const effectiveTheme = themeMode === "system" ? systemTheme : themeMode;
+
+  const handleMinimize = () => {
+    void ipc.minimizeReviewWindow().catch((err) => {
+      showToast(`最小化失败：${String(err)}`);
+    });
+  };
+
+  const handleToggleMaximize = () => {
+    void ipc
+      .toggleMaximizeReviewWindow()
+      .then((next) => setIsMaximized(next))
+      .catch((err) => {
+        showToast(`调整窗口大小失败：${String(err)}`);
+      });
+  };
 
   return (
     <div
-      className="flex h-full w-full flex-col overflow-hidden rounded-none"
+      className="relative flex h-full w-full flex-col overflow-hidden rounded-none"
       style={{
         backgroundColor: "var(--bg-canvas)",
-        border: "1px solid var(--border-hairline)",
+        border: isMaximized ? "none" : "1px solid var(--border-hairline)",
       }}
     >
-      {/* 50px 顶栏：清晰三段主导航 */}
+      {/* 50px 顶栏：左侧品牌 + 中央纯粹二段胶囊 + 右侧功能/窗口控制分区 */}
       <header
         data-tauri-drag-region
         className="flex h-[50px] shrink-0 items-center justify-between px-4 text-[12px] font-medium"
@@ -776,8 +863,8 @@ export function ReviewWindow() {
           borderBottom: "1px solid var(--border-hairline)",
         }}
       >
-        <div data-tauri-drag-region className="flex items-center gap-2">
-          <BrandLogo size={22} />
+        <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
+          <BrandLogo size={20} />
           <span
             data-tauri-drag-region
             className="text-[13px] font-semibold tracking-tight"
@@ -787,10 +874,11 @@ export function ReviewWindow() {
           </span>
         </div>
 
-        {/* 中央三段式分段导航 */}
+        {/* 中央纯粹二段胶囊：待批阅 | 全部记录 */}
         <nav
-          className="flex items-center gap-1 rounded-[9px] p-1"
+          className="flex shrink-0 items-center gap-1 rounded-[9px] p-1"
           style={{ backgroundColor: "var(--bg-subtle)" }}
+          aria-label="主视图切换"
         >
           {navTabs.map((item) => {
             const Icon = item.icon;
@@ -799,16 +887,19 @@ export function ReviewWindow() {
               <button
                 key={item.key}
                 type="button"
-                onClick={() => setTab(item.key)}
+                onClick={() => {
+                  closeSettingsModal();
+                  setTab(item.key);
+                }}
                 className="qb-transition inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 text-[12px] font-medium"
                 style={{
                   backgroundColor: active ? "var(--bg-elevated)" : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                  boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
+                  boxShadow: active ? "0 1px 2px rgba(28, 25, 23, 0.08)" : "none",
                 }}
               >
                 <Icon
-                  size={13}
+                  size={13.5}
                   style={{
                     color: active ? "var(--accent-beacon)" : "var(--text-muted)",
                   }}
@@ -816,10 +907,10 @@ export function ReviewWindow() {
                 <span>{item.label}</span>
                 {item.badge && (
                   <span
-                    className="qb-mono inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1 text-[10px] font-semibold"
+                    className="qb-mono inline-flex h-[16px] min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold"
                     style={{
                       backgroundColor: item.highlightBadge
-                        ? "var(--accent-beacon-glow)"
+                        ? "var(--accent-beacon-bg)"
                         : "var(--border-hairline)",
                       color: item.highlightBadge
                         ? "var(--accent-beacon)"
@@ -834,39 +925,146 @@ export function ReviewWindow() {
           })}
         </nav>
 
-        <div className="flex items-center gap-1">
+        {/* 右侧：[主题切换] [设置] | [最小化] [最大化/还原] [关闭] */}
+        <div
+          data-tauri-drag-region
+          className="flex min-w-0 flex-1 items-center justify-end gap-1"
+        >
           <button
             type="button"
             title={`切换外观主题（当前：${
               themeMode === "system" ? "跟随系统" : themeMode === "dark" ? "深岩" : "暖纸"
             }）`}
+            aria-label="切换外观主题"
             onClick={() => void cycleTheme()}
-            className="qb-transition inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent hover:opacity-80"
+            className="qb-icon-btn h-7 w-7"
             style={{ color: "var(--text-secondary)" }}
           >
-            {themeMode === "dark" ? <Moon size={14} /> : <Sun size={14} />}
+            {effectiveTheme === "dark" ? <Moon size={14} /> : <Sun size={14} />}
           </button>
 
           <button
             type="button"
-            title="关闭窗口 (Esc)"
-            onClick={() => void handleCloseReview()}
-            className="qb-transition inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent hover:opacity-80"
-            style={{ color: "var(--text-muted)" }}
+            title="设置"
+            aria-label="设置"
+            aria-expanded={settingsOpen}
+            onClick={() => {
+              if (settingsOpen) {
+                closeSettingsModal();
+              } else {
+                openSettingsModal("general", false);
+              }
+            }}
+            className="qb-icon-btn h-7 w-7"
+            style={{
+              backgroundColor: settingsOpen ? "var(--accent-beacon-bg)" : "transparent",
+              color: settingsOpen ? "var(--accent-beacon)" : "var(--text-secondary)",
+            }}
           >
-            <X size={15} />
+            <SettingsIcon size={14} />
           </button>
+
+          <span
+            aria-hidden="true"
+            className="mx-1.5 h-3.5 w-[1px]"
+            style={{ backgroundColor: "var(--border-hairline)" }}
+          />
+
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              title="最小化"
+              aria-label="最小化"
+              onClick={handleMinimize}
+              className="qb-icon-btn h-7 w-7"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <line x1="3" y1="8.5" x2="13" y2="8.5" />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              title={isMaximized ? "还原" : "最大化"}
+              aria-label={isMaximized ? "还原窗口" : "最大化窗口"}
+              onClick={handleToggleMaximize}
+              className="qb-icon-btn h-7 w-7"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {isMaximized ? (
+                <svg
+                  width="11.5"
+                  height="11.5"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="2.6" y="4.8" width="8.4" height="8.4" rx="1.4" />
+                  <path d="M5.4 4.8V3.7a1.1 1.1 0 0 1 1.1-1.1h5.8a1.1 1.1 0 0 1 1.1 1.1v5.8a1.1 1.1 0 0 1-1.1 1.1H11" />
+                </svg>
+              ) : (
+                <svg
+                  width="11.5"
+                  height="11.5"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.45"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="3" width="10" height="10" rx="1.6" />
+                </svg>
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="关闭窗口 (Esc)"
+              aria-label="关闭窗口"
+              onClick={() => void handleCloseReview()}
+              className="qb-icon-btn qb-close-btn h-7 w-7"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <line x1="3.8" y1="3.8" x2="12.2" y2="12.2" />
+                <line x1="12.2" y1="3.8" x2="3.8" y2="12.2" />
+              </svg>
+            </button>
+          </div>
         </div>
       </header>
 
       {/* 待批阅进度细线（仅本次已开始处理且仍有剩余时柔和展示） */}
       {tab === "review" && currentCard && processedCount > 0 && (
         <div
-          className="h-[2px] w-full shrink-0"
+          className="pointer-events-none absolute inset-x-0 top-[50px] z-10 h-[2px]"
           style={{ backgroundColor: "var(--border-hairline)" }}
         >
           <div
-            className="qb-transition h-full"
+            className="h-full motion-safe:transition-[width] motion-safe:duration-150"
             style={{
               width: `${progressPct}%`,
               backgroundColor: "var(--accent-beacon)",
@@ -879,7 +1077,8 @@ export function ReviewWindow() {
       <main className="min-h-0 flex-1 overflow-hidden">
         {tab === "review" && (
           <ReviewTabView
-            loading={loadingCards}
+            loading={loading}
+            showLoadingHint={showLoadingHint}
             cards={cards}
             availableTags={allTagStats}
             currentCard={currentCard}
@@ -892,6 +1091,7 @@ export function ReviewWindow() {
             onSelectCard={handleSelectReviewCard}
             onToggleQueueCollapsed={handleToggleQueueCollapsed}
             onToggleExpanded={() => setExpanded((v) => !v)}
+            onCloseExpanded={() => setExpanded(false)}
             busyAction={busyAction}
             queuedCount={queuedCount}
             failedCount={failedCount}
@@ -905,7 +1105,7 @@ export function ReviewWindow() {
                   await pendingRecordSaves.current.get(targetId);
                   await ipc.retrySingleBeacon(targetId);
                   removeCardAndAdvance(targetId);
-                  await refreshData(true);
+                  await refreshData();
                   showToast("已开始生成 AI 线索，完成后会自动回到「待批阅」");
                 } catch (err) {
                   showToast(`触发生成失败：${String(err)}`);
@@ -927,6 +1127,7 @@ export function ReviewWindow() {
             onEscapeCurrent={() => {
               if (currentCard) void handleEscapeById(currentCard.id);
             }}
+            onCopyMarkdown={handleCopyMarkdown}
             onRetryFailed={() => void handleRetryFailed()}
             onOpenAnchor={(anchor) => void handleOpenAnchor(anchor)}
             onClickTag={(tag) => {
@@ -934,10 +1135,7 @@ export function ReviewWindow() {
               setTab("records");
             }}
             onGoRecords={() => setTab("records")}
-            onGoSettings={() => {
-              setSettingsSection("ai");
-              setTab("settings");
-            }}
+            onGoSettings={() => openSettingsModal("ai", false)}
             onClose={() => void handleCloseReview()}
           />
         )}
@@ -945,18 +1143,16 @@ export function ReviewWindow() {
         {tab === "records" && (
           <RecordsTabView
             records={records}
-            loading={loadingRecords}
+            loading={loading}
+            showLoadingHint={showLoadingHint}
             needsApiKey={needsApiKey}
             escapeTargetName={escapeTargetName}
-            onGoSettings={() => {
-              setSettingsSection("ai");
-              setTab("settings");
-            }}
+            onGoSettings={() => openSettingsModal("ai", false)}
             onExportRecord={async (id) => {
               try {
                 await pendingRecordSaves.current.get(id);
                 const res = await ipc.reviewExportBeacon(id);
-                await refreshData(true);
+                await refreshData();
                 showToast("已存为 Markdown 笔记", {
                   actionLabel: "打开文件",
                   onAction: () => {
@@ -969,19 +1165,19 @@ export function ReviewWindow() {
             }}
             onArchiveRecord={async (id) => {
               await ipc.reviewArchiveBeacon(id, "low_value");
-              await refreshData(true);
+              await refreshData();
               showToast(STATUS_META.archived.label);
             }}
             onRestoreToReady={async (id) => {
               const nextStatus = await ipc.restoreBeaconToReady(id);
-              await refreshData(true);
+              await refreshData();
               showToast(
                 nextStatus === "ready" ? "已恢复到「待批阅」" : "已重新加入后台整理队列",
               );
             }}
             onRetryRecord={async (id) => {
               await ipc.retrySingleBeacon(id);
-              await refreshData(true);
+              await refreshData();
               showToast("已重新加入后台整理队列");
             }}
             onReanalyzeWithHint={(id, hint) => handleReanalyzeWithHint(id, hint, false)}
@@ -990,10 +1186,7 @@ export function ReviewWindow() {
             onSaveBeaconTags={handleSaveBeaconTags}
             onDeleteRecord={handleDeleteRecord}
             onEscapeRecord={handleEscapeById}
-            onCopyMarkdown={async (text) => {
-              await ipc.copyTextToClipboard(text);
-              showToast("已复制 Markdown 内容到剪贴板");
-            }}
+            onCopyMarkdown={handleCopyMarkdown}
             onOpenAnchor={handleOpenAnchor}
             onOpenExportDir={handleOpenExportDir}
             onTriggerCapture={async () => {
@@ -1004,28 +1197,36 @@ export function ReviewWindow() {
           />
         )}
 
-        {tab === "settings" && (
-          <SettingsTabView
-            initialSection={settingsSection}
-            settings={settings}
-            apiKeyStatus={apiKeyStatus}
-            voiceCredentialStatus={voiceCredentialStatus}
-            telemetry={telemetry}
-            onSaveAll={handleSaveAllSettings}
-            onDeleteApiKey={handleDeleteApiKey}
-            onDeleteVoiceCredentials={handleDeleteVoiceCredentials}
-            onTestConnection={(baseUrl, model, keyOverride) =>
-              ipc.testLlmConnection(baseUrl, model, keyOverride)
-            }
-            onTestVoiceConnection={(appId, keyOverride, secretOverride) =>
-              ipc.testVoiceConnection(appId, keyOverride, secretOverride)
-            }
-            onOpenExportDir={handleOpenExportDir}
-            onTriggerCaptureTest={() => ipc.triggerCaptureTest()}
-            onRetryFailed={handleRetryFailed}
-          />
-        )}
       </main>
+
+      {/* 居中悬浮设置卡（方案 A2 精修版，轻暖雾遮罩不销毁底层阅读现场） */}
+      {settingsOpen && (
+        <SettingsTabView
+          initialSection={settingsSection}
+          autoExpandVoice={autoExpandVoice}
+          appVersion={appVersion}
+          themeMode={themeMode}
+          settings={settings}
+          apiKeyStatus={apiKeyStatus}
+          voiceCredentialStatus={voiceCredentialStatus}
+          telemetry={telemetry}
+          showLoadingHint={showLoadingHint}
+          onClose={closeSettingsModal}
+          onChangeTheme={handleChangeTheme}
+          onSaveAll={handleSaveAllSettings}
+          onDeleteApiKey={handleDeleteApiKey}
+          onDeleteVoiceCredentials={handleDeleteVoiceCredentials}
+          onTestConnection={(baseUrl, model, keyOverride) =>
+            ipc.testLlmConnection(baseUrl, model, keyOverride)
+          }
+          onTestVoiceConnection={(appId, keyOverride, secretOverride) =>
+            ipc.testVoiceConnection(appId, keyOverride, secretOverride)
+          }
+          onOpenExportDir={handleOpenExportDir}
+          onTriggerCaptureTest={() => ipc.triggerCaptureTest()}
+          onRetryFailed={handleRetryFailed}
+        />
+      )}
 
       {/* 交互式操作反馈 Toast（支持点击撤销/打开文件） */}
       {visibleToast && (

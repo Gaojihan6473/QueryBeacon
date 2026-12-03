@@ -39,7 +39,7 @@ interface StatusBadgeProps {
   variant: "compact" | "detail" | "quiet";
 }
 
-/** 统一状态徽章：compact 用于左侧列表，quiet 用于右侧详情标签行极轻无框态，detail 保留圆角印章态 */
+/** 统一状态徽章：compact 用于左侧列表（无框无底色轻语态），quiet 用于右侧详情标签行极轻无框态，detail 保留圆角印章态 */
 export function StatusBadge({ status, variant }: StatusBadgeProps) {
   const meta = STATUS_META[status] ?? STATUS_META.archived;
 
@@ -62,14 +62,12 @@ export function StatusBadge({ status, variant }: StatusBadgeProps) {
   if (variant === "compact") {
     return (
       <span
-        className="inline-flex shrink-0 items-center gap-[4.5px] rounded-[5px] px-[6px] py-[1px] text-[10.5px] font-medium leading-[1.4]"
+        className="inline-flex shrink-0 items-center gap-[5px] text-[11px] font-medium leading-[1.35]"
         style={{
-          backgroundColor: meta.bg,
-          color: meta.color,
-          border: `1px solid ${meta.border}`,
+          color: meta.hollowDot ? "var(--status-archived-fg-soft)" : meta.color,
         }}
       >
-        <StatusDot status={status} size={5} />
+        <StatusDot status={status} size={5.5} />
         <span>{meta.label}</span>
       </span>
     );

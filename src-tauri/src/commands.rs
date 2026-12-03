@@ -6,7 +6,7 @@ use crate::models::{
     AiGenerateMode, ApiKeyStatus, AppSettings, BeaconRecordItem, CaptureDragState,
     CaptureImagePreview, CaptureSessionContext, ContextSource, DiscardReason, EdgeStatePayload,
     EscapeResult, ExportResult, LlmTestResult, ReviewCardItem, ReviewTab, TelemetrySummary,
-    VoiceCredentialStatus,
+    ThemeMode, VoiceCredentialStatus,
 };
 use crate::os::context::screenshot::{self, CaptureScreenshotState};
 use crate::os::edge_probe::{self, CAPTURE_OPEN, EDGE_DRAGGING};
@@ -17,9 +17,11 @@ use crate::storage::sqlite::Database;
 use crate::storage::{attachments, credentials};
 use crate::voice::{xfyun, VoiceSessionManager};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    window::Color, AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindowBuilder,
+};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -697,19 +699,22 @@ pub fn get_edge_state(state: State<'_, AppState>) -> Result<EdgeStatePayload, St
 }
 
 fn bring_window_to_front(win: &tauri::WebviewWindow) {
+    let was_minimized = win.is_minimized().unwrap_or(false);
     #[cfg(windows)]
     if let Ok(raw_hwnd) = win.hwnd() {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetForegroundWindow, ShowWindow, SW_SHOWNORMAL,
+            SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
         };
         let hwnd = HWND(raw_hwnd.0);
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = ShowWindow(hwnd, if was_minimized { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(hwnd);
         }
     }
-    let _ = win.unminimize();
+    if was_minimized {
+        let _ = win.unminimize();
+    }
     let _ = win.show();
     let _ = win.set_focus();
 }
@@ -732,20 +737,59 @@ pub fn open_or_focus_review(app: &AppHandle, tab: ReviewTab) {
             return;
         }
 
-        let url = format!("index.html?window=review&tab={}", tab.as_str());
+        let theme = app_handle
+            .state::<AppState>()
+            .db
+            .get_settings()
+            .map_or(ThemeMode::System, |settings| settings.theme);
+        let (theme_param, dark) = match theme {
+            ThemeMode::Light => ("light", false),
+            ThemeMode::Dark => ("dark", true),
+            ThemeMode::System => (
+                "system",
+                app_handle
+                    .get_webview_window("beacon-edge")
+                    .and_then(|window| window.theme().ok())
+                    == Some(Theme::Dark),
+            ),
+        };
+        // Match --bg-canvas while WebView2 is loading the frontend.
+        let canvas = if dark {
+            Color(26, 27, 30, 255)
+        } else {
+            Color(250, 248, 244, 255)
+        };
+        let url = format!(
+            "index.html?window=review&tab={}&theme={theme_param}",
+            tab.as_str()
+        );
         match WebviewWindowBuilder::new(&app_handle, "beacon-review", WebviewUrl::App(url.into()))
             .title("QueryBeacon")
-            .inner_size(840.0, 620.0)
+            .inner_size(980.0, 640.0)
             .min_inner_size(720.0, 520.0)
             .decorations(false)
+            .background_color(canvas)
             .shadow(true)
             .visible(true)
             .focused(true)
             .resizable(true)
+            .maximizable(true)
+            .minimizable(true)
             .center()
             .build()
         {
             Ok(win) => {
+                let win_for_events = win.clone();
+                let last_maximized = Arc::new(AtomicBool::new(win.is_maximized().unwrap_or(false)));
+                win.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Resized(_)) {
+                        if let Ok(maximized) = win_for_events.is_maximized() {
+                            if last_maximized.swap(maximized, Ordering::AcqRel) != maximized {
+                                let _ = win_for_events.emit("beacon:review-maximized", maximized);
+                            }
+                        }
+                    }
+                });
                 bring_window_to_front(&win);
             }
             Err(e) => {
@@ -787,6 +831,38 @@ pub fn close_review_window(app: AppHandle) {
         let _ = win.close();
     }
     focus::restore_prev_hwnd();
+}
+
+#[tauri::command]
+pub fn minimize_review_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("beacon-review") {
+        win.minimize().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn toggle_maximize_review_window(app: AppHandle) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("beacon-review") else {
+        return Ok(false);
+    };
+    let maximized = win.is_maximized().map_err(|e| e.to_string())?;
+    if maximized {
+        win.unmaximize().map_err(|e| e.to_string())?;
+    } else {
+        win.maximize().map_err(|e| e.to_string())?;
+    }
+    let next = win.is_maximized().unwrap_or(!maximized);
+    let _ = win.emit("beacon:review-maximized", next);
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn is_review_window_maximized(app: AppHandle) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("beacon-review") else {
+        return Ok(false);
+    };
+    win.is_maximized().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1356,4 +1432,9 @@ pub fn splash_ready(app: AppHandle) {
 #[tauri::command]
 pub fn finish_splash(app: AppHandle) {
     crate::complete_splash_handoff(&app);
+}
+
+#[tauri::command]
+pub fn edge_dock_prepared() -> bool {
+    crate::mark_edge_dock_prepared()
 }

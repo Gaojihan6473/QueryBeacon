@@ -1,23 +1,36 @@
 :root {
   --bg-canvas: #faf8f4;
+  --bg-sidebar: #f6f3ed;
   --bg-elevated: #fdfcfa;
   --bg-subtle: #f1ede6;
   --bg-subtle-soft: rgba(241, 237, 230, 0.58);
+  --bg-hover: rgba(28, 25, 23, 0.045);
   --clip-bg: #f6f2eb;
   --clip-border: rgba(28, 25, 23, 0.055);
   --clip-spine: rgba(217, 119, 6, 0.42);
   --clip-spine-hover: rgba(217, 119, 6, 0.78);
   --clip-icon: rgba(217, 119, 6, 0.68);
   --border-hairline: rgba(28, 25, 23, 0.08);
-  --border-float: rgba(28, 25, 23, 0.11);
+  --border-hairline-soft: rgba(28, 25, 23, 0.055);
+  --border-input: rgba(28, 25, 23, 0.12);
+  --border-float: rgba(28, 25, 23, 0.15);
   --text-primary: #1c1917;
+  --text-archived-title: #4c4844;
   --text-quote: #44403c;
   --text-secondary: #57534e;
   --text-muted: #a8a29e;
+  --text-settings-muted: #928c85;
+  --text-faint: #b4aea8;
   --accent-beacon: #d97706;
+  --accent-beacon-bg: rgba(217, 119, 6, 0.11);
   --accent-beacon-glow: rgba(217, 119, 6, 0.24);
   --accent-challenge: #c2410c;
   --accent-save: #2f6f5e;
+  --accent-save-bg: rgba(47, 111, 94, 0.09);
+  --kbd-bg: #fdfcfa;
+  --kbd-shadow: 0 1px 0 rgba(28, 25, 23, 0.12);
+  --modal-backdrop: rgba(28, 25, 23, 0.26);
+  --modal-shadow: 0 28px 64px -14px rgba(28, 25, 23, 0.24), 0 0 0 1px rgba(28, 25, 23, 0.09);
   --status-ready-dot: #d97706;
   --status-ready-fg: #9a4f06;
   --status-ready-bg: rgba(217, 119, 6, 0.11);
@@ -32,6 +45,7 @@
   --status-escalated-border: rgba(59, 110, 165, 0.28);
   --status-archived-dot: #78716c;
   --status-archived-fg: #57534e;
+  --status-archived-fg-soft: #87807a;
   --status-archived-bg: rgba(28, 25, 23, 0.048);
   --status-archived-border: rgba(28, 25, 23, 0.15);
   --status-failed-dot: #c2410c;
@@ -56,6 +70,12 @@
   --shadow-dock-lit: -2px 0 8px -1px rgba(217, 119, 6, 0.18), var(--shadow-dock);
 
   /* 右侧停靠小块（A2-2 半环闸门 · 光纤贴缘） */
+  --dock-idle-width: 26px;
+  --dock-height: 48px;
+  --dock-radius: 12px;
+  --dock-mark-width: 31px;
+  --dock-mark-height: 28px;
+  --dock-mark-inset: 9px;
   --dock-bg: #ece7de;
   --dock-bg-lit: #f4efe6;
   --dock-border-lit: rgba(217, 119, 6, 0.34);
@@ -67,6 +87,12 @@
   --dock-orb: #d97706;
   --dock-orb-glow: rgba(217, 119, 6, 0.24);
   --dock-rail: rgba(217, 119, 6, 0.20);
+  --dock-panel-bg: #f6f2eb;
+  --dock-panel-bg-hover: #fdfcfa;
+  --dock-panel-border: rgba(28, 25, 23, 0.11);
+  --dock-panel-border-hover: rgba(28, 25, 23, 0.22);
+  --dock-panel-shadow: 0 2px 7px -2px rgba(28, 25, 23, 0.13);
+  --dock-panel-shadow-hover: 0 4px 11px -3px rgba(28, 25, 23, 0.19);
 
   --font-sans: "Inter", "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", monospace;
@@ -75,24 +101,37 @@
 
 [data-theme="dark"] {
   --bg-canvas: #1a1b1e;
-  --bg-elevated: #212124;
+  --bg-sidebar: #18191c;
+  --bg-elevated: #222327;
   --bg-subtle: #25272c;
   --bg-subtle-soft: rgba(37, 39, 44, 0.62);
+  --bg-hover: rgba(255, 255, 255, 0.055);
   --clip-bg: #1f2025;
   --clip-border: rgba(255, 255, 255, 0.065);
   --clip-spine: rgba(245, 158, 11, 0.42);
   --clip-spine-hover: rgba(245, 158, 11, 0.80);
   --clip-icon: rgba(245, 158, 11, 0.72);
   --border-hairline: rgba(255, 255, 255, 0.09);
-  --border-float: rgba(255, 255, 255, 0.13);
+  --border-hairline-soft: rgba(255, 255, 255, 0.06);
+  --border-input: rgba(255, 255, 255, 0.12);
+  --border-float: rgba(255, 255, 255, 0.16);
   --text-primary: #f4f4f5;
+  --text-archived-title: #b9b9c1;
   --text-quote: #c8c8d0;
   --text-secondary: #a1a1aa;
   --text-muted: #71717a;
+  --text-settings-muted: #71717a;
+  --text-faint: #5e5e68;
   --accent-beacon: #f59e0b;
+  --accent-beacon-bg: rgba(245, 158, 11, 0.15);
   --accent-beacon-glow: rgba(245, 158, 11, 0.28);
   --accent-challenge: #ea580c;
   --accent-save: #34d399;
+  --accent-save-bg: rgba(52, 211, 153, 0.12);
+  --kbd-bg: #26282e;
+  --kbd-shadow: 0 1px 0 rgba(0, 0, 0, 0.45);
+  --modal-backdrop: rgba(0, 0, 0, 0.60);
+  --modal-shadow: 0 32px 72px -12px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.10);
   --status-ready-dot: #f59e0b;
   --status-ready-fg: #fbbf24;
   --status-ready-bg: rgba(245, 158, 11, 0.14);
@@ -107,6 +146,7 @@
   --status-escalated-border: rgba(96, 165, 250, 0.34);
   --status-archived-dot: #a1a1aa;
   --status-archived-fg: #d4d4d8;
+  --status-archived-fg-soft: #82828d;
   --status-archived-bg: rgba(255, 255, 255, 0.06);
   --status-archived-border: rgba(255, 255, 255, 0.17);
   --status-failed-dot: #fb923c;
@@ -142,4 +182,10 @@
   --dock-orb: #ee9e1b;
   --dock-orb-glow: rgba(245, 158, 11, 0.26);
   --dock-rail: rgba(245, 158, 11, 0.22);
+  --dock-panel-bg: #26282e;
+  --dock-panel-bg-hover: #2f3138;
+  --dock-panel-border: rgba(255, 255, 255, 0.12);
+  --dock-panel-border-hover: rgba(255, 255, 255, 0.24);
+  --dock-panel-shadow: 0 3px 9px -2px rgba(0, 0, 0, 0.44);
+  --dock-panel-shadow-hover: 0 5px 13px -2px rgba(0, 0, 0, 0.58);
 }
