@@ -2,7 +2,7 @@
 
 | 属性 | 说明 |
 | :--- | :--- |
-| **当前基线版本** | `v0.2.4`（Windows 10 `19041+` / Windows 11 x64） |
+| **当前基线版本** | `v0.2.5`（Windows 10 `19041+` / Windows 11 x64） |
 | **文档定位** | 系统架构、底层实现契约、数据模型、非功能红线与发布流程的唯一技术基准 |
 | **配套文档** | 产品规格见 [querybeacon_prd.md](querybeacon_prd.md)；核心理念见 [querybeacon_philosophy.md](querybeacon_philosophy.md) |
 
@@ -116,10 +116,17 @@ flowchart TB
 * `voice_app_id` 存入设置 JSON，`APIKey` / `APISecret` 托管于 Windows Credential Manager；状态与文本经 `beacon:voice-state` / `beacon:voice-transcript` 事件实时推送至捕获窗，停止/超时/关闭瞬间发送结束帧并立即销毁音频流。
 
 ### 2.4 主面板编辑、标签与状态一致性
+* **统一双翼抽屉工作台（A2 前后场金线分区）：** 移除原独立 `ReviewTabView` 与顶栏 Tab 导航，主窗口直达 `RecordsTabView` 的 `2C × C1-B` 双翼工作台（左主翼自适应 `flex-1` 通栏搜索 + 轻量 `+ 写草稿` 按钮 + 双列/单列纸卡流，右翼固定 `312px` `DrawerGroupRail` 单滚动容器 + `scrollbar-gutter: stable` 确保上下 0px 右侧齐平，居中 `640px` `DrawerDetailModal` 暖纸详情浮笺，底部 100% 留白）。右翼以 `.qb-drawer-gold-divider` 渐隐暖金细线切分上方前场「草稿」（A2 眉标 + `.is-draft-loose` 微散暖白活页纸叠，对应 `cluster_id IS NULL AND status IN ('queued','processing','ready','failed')`）与下方后场「抽屉」（第一摞「未分组」100% 复用中性素纸叠，对应 `cluster_id IS NULL AND status IN ('archived','expired','exported','escalated')`，往下为自定义彩色纸叠）。`beacon-review` 建窗显式调用 `.disable_drag_drop_handler()` 解除 Windows WebView2 文件拖放 `IDropTarget` 劫持以启用原生 HTML5 卡片/分组跨区拖拽（含搜索态向 0 命中分组拖入），前端同步拦截外部 `Files` 拖入防误导航。
+* **逐条未读高亮与提醒契约（零 Schema 变更）：** `RecordsTabView` 接收 `list_all_records` 返回的全部非废纸篓记录，通过 `resolveRecordBucket` 互斥划分为前场 `draft`、抽屉 `unfiled` 与自定义分组 `number`。复用 `beacons.reviewed_at` 持久化“是否已点开查看”状态：新捕获进入草稿区的活跃记录初始 `reviewed_at = NULL`（`escalated` 与原地 `create_blank_draft` 初始即写入 `reviewed_at`），前端 `isUnreadDraftRecord` 对此类卡片呈现淡暖纸高亮（`data-unread="true"`，无渐变、无角标圆点）；`mark_beacon_viewed(beacon_id)`、`move_beacon_to_group(beacon_id, group_id)`（移入分组或抽屉「未分组」并置 `status = 'archived'`）与 `move_beacon_to_draft(beacon_id)`（从抽屉移回前场草稿、续期 14 天且不误亮未读灯）统一收口于 `src/shared/ipc.ts` 并触发 `reveal_gate` 重算。`reveal_gate` 统计 `status = 'ready' AND cluster_id IS NULL AND reviewed_at IS NULL`（按立即 / 延迟 N 小时 / 固定时段三模式门控）。
+* **精简卡片与详情浮笺：** 卡片底脚移除 `已导出` 外显印记（详情浮笺仍保留 `已导出笔记 ↗` 打开入口）；抽屉「未分组」中 `status = 'expired'` 的沉降记录在底脚轻显 `自然沉降`；详情浮笺顶栏保持极简（仅展示创建时间、上下翻页与关闭，无分组下拉），底部操作栏原地支持 `整理中 / 重新整理 / 生成线索`。跨区与分组 IPC 收口于 `src/shared/ipc.ts`。`create_drawer_group`、`delete_drawer_group`、`move_beacon_to_group` 与 `move_beacon_to_draft` 维护记录归属、状态与人工覆盖锁。删除分组将组内记录退回抽屉「未分组」（`archived`）。
+* **整组拖拽换序：** `DrawerGroupRail` 在拖起时测量原始行距，以相对布局定位的 `top` 过渡展示占位与让位，保持纸叠的布局绘制路径。列表内松手时保留正在运行的过渡，待到位后在同一次渲染里移除预览偏移并换序，通过 `reorder_drawer_groups` 保存。取消拖拽时将预览目标设回原位。落位后等待指针再次移动才恢复悬停反馈，换序期间沿用分组焦点样式。系统开启减少动态效果时直接更新位置。换序只更新排序值，组内记录的 `cluster_id` 保持原值。
+* **密钥设置显示：** `SettingsTabView` 在状态行显示 IPC 返回的已保存 API Key 尾号。密码输入框显示替换提示，输入新值后按现有设置流程保存。
 * **切换隔离与自动保存：** 待批阅与全部记录均以记录 `id` 作为详情组件 React `key`，切换时旧详情提交本条草稿。正文（`save_beacon_text`）与批注（`save_user_note`）共用 650ms 防抖串行自动保存（IME 组字期暂停）；导出、补词重算或关闭主面板前等待已提交保存落盘。
 * **切换与刷新首帧：** 记录列表在渲染时解析有效选中项及详情，提交画面前重置详情滚动位置。数据刷新保留上次成功结果，只有最新请求才替换画面；主面板首屏与设置浮层的加载提示延迟 `180ms` 出现，避免本地快速返回时闪现加载文案。设置浮层使用一层淡入，分组切换从各分组顶部显示。
 * **截图详情首帧：** 现场贴条依据记录的 `imagePath` 首帧预留 `108×64` 缩略图位置，并从同一元数据推导现场类型和来源标题。WebView2 解码成功后只更新占位框内的图片，忽略已经切离的记录请求。主面板内存最多缓存最近三张小图的 data URL，单项最多 524,288 个字符，用于切回记录时直接显示。
 * **Markdown 实时预览：** 单一原生 `textarea` 保持整篇选区/撤销/IME 体验，通过镜像行高定位当前行显示源码，其余行由 React 渲染安全 Markdown 子集（HTML 与图片语法按纯文本显示，HTTP(S) 链接仅在点击时经 IPC 打开）。
+* **详情复制：** `DrawerDetailModal` 用 `formatRecordForMarkdownCopy` 将记录原话、捕获现场及批注格式化为 Markdown，经既有 `copy_text_to_clipboard` 写入剪贴板。格式化输入仅依赖原始记录字段，插旗记录的标题也使用原始现场。
+* **本地关键词筛选：** `RecordsTabView` 的工作台和废纸篓共用 `matchesSearchFilter`，在已载入的记录上执行忽略大小写的多词子串匹配。分组 ID 用于统计工作台命中分布和组内筛选，分组名称不进入关键词匹配。
 * **标签治理：** `save_beacon_tags` 执行清洗归一化（去前导 `#`、去重、单条限长 20 字、用户上限 8 个、AI 上限 4 个）并写入 `beacons.custom_tags_json`；查询以 `COALESCE(b.custom_tags_json, a.topic_tags_json)` 输出；标签浮层经 React Portal 挂载至根层并自适应上下翻转，搜索芯片命中时播放 `qbSearchFlash` 淡琥珀描边提示。
 * **删除 5 秒事务撤销：** `delete_beacon` 在单事务内快照主记录与全部 `beacon_analyses` 版本至内存并级联删除，5 秒内 `undo_delete_beacon` 原 ID 事务恢复（原为 `processing` 则回置 `queued` 并唤醒 Worker）；撤销提示到期前 `240ms` 启动透明度渐隐。
 
@@ -134,12 +141,12 @@ flowchart TB
 
 ## 3. 数据模型与状态机
 
-### 3.1 SQLite WAL 表结构（当前迁移版本：`v3`）
+### 3.1 SQLite WAL 表结构（当前迁移版本：`v5`）
 
-> 通过 `schema_migrations` 增量演进：`v1` 建 4 张核心表，`v2` 增 `user_note`、`pending_hint` 与过期索引，`v3` 增 `custom_tags_json`。`v0.3` 向量与聚类表延迟至对应阶段再迁移引入。
+> 通过 `schema_migrations` 增量演进：`v1` 建 4 张核心表，`v2` 增 `user_note`、`pending_hint` 与过期索引，`v3` 增 `custom_tags_json`，`v4` 增 `touched_at`、`exported_at`、`exported_path`、`trashed_at`、`pre_trash_status` 与废纸篓索引，`v5` 新增 `drawer_groups` 表、`beacons.group_locked` 列与 `idx_beacons_cluster` 索引（复用 `beacons.cluster_id` 存储抽屉分组归属；`settings` 表复用 `last_review_opened_at` 键记录看过即熄灯时间戳）。`v0.3` 向量与聚类表延迟至对应阶段再迁移引入。
 
 ```sql
--- 1. 核心信标记录表（当前生效：migration v1–v3 完整列）
+-- 1. 核心信标记录表（当前生效：migration v1–v5 完整列）
 CREATE TABLE beacons (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     uuid             TEXT NOT NULL UNIQUE,
@@ -151,19 +158,37 @@ CREATE TABLE beacons (
     source_app       TEXT NOT NULL,          -- 进程名，如 msedge.exe
     source_title     TEXT NOT NULL,          -- 窗口标题
     source_anchor    TEXT,                   -- 浏览器 URL 或来源锚点
-    status           TEXT NOT NULL,          -- 见 3.2 状态机（8 态枚举）
+    status           TEXT NOT NULL,          -- 见 3.2 状态机（9 态枚举，含 trashed）
     discard_reason   TEXT,                   -- 'low_value' | 'context_drift' | NULL
-    cluster_id       INTEGER,                -- 预留：v0.3 暗礁/灵感簇 ID
+    cluster_id       INTEGER,                -- v5 起复用为抽屉分组 ID（drawer_groups.id，NULL 表示未归类）
+    group_locked     INTEGER NOT NULL DEFAULT 0, -- v5: 人工移动/叠建/退回未归类锁，供后续自动归类避让
     user_note        TEXT,                   -- v2: 用户 Markdown 手动批注
     pending_hint     TEXT,                   -- v2: 原地补词重算暂存提示
     custom_tags_json TEXT,                   -- v3: 用户手工标签 JSON（NULL 时沿用 AI 标签）
     created_at       INTEGER NOT NULL,       -- Unix 毫秒时间戳
+    touched_at       INTEGER,                -- v4: 最近活跃时间（编辑正文/批注/标签/补词/恢复刷新，续期 14 天）
     analyzed_at      INTEGER,
     reviewed_at      INTEGER,
-    expires_at       INTEGER NOT NULL        -- created_at + 14 天
+    expires_at       INTEGER NOT NULL,       -- touched_at + 14 天（久未翻动静默滑进抽屉）
+    exported_at      INTEGER,                -- v4: 最近导出本地 Markdown 时间戳（独立外部导出印记）
+    exported_path    TEXT,                   -- v4: 最近导出的本地 Markdown 路径
+    trashed_at       INTEGER,                -- v4: 移入废纸篓时间戳（满 30 天自动物理清理）
+    pre_trash_status TEXT                    -- v4: 移入废纸篓前的原状态（供撤销还原回原位）
 );
 CREATE INDEX idx_beacons_status_created ON beacons(status, created_at);
 CREATE INDEX idx_beacons_status_expires ON beacons(status, expires_at);
+CREATE INDEX idx_beacons_status_trashed ON beacons(status, trashed_at);
+CREATE INDEX idx_beacons_cluster ON beacons(cluster_id);
+
+-- 1.5 抽屉分组表（v5）
+CREATE TABLE drawer_groups (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    palette     TEXT NOT NULL DEFAULT 'amber', -- 'amber' | 'slate' | 'sage' | 'ivory' | 'rose'
+    sort_order  INTEGER NOT NULL DEFAULT 0, -- 拖拽换序持久化顺序（升序，与 settings.drawer_unfiled_sort_order 共用同一抽屉序列；新建分组自动取 MIN-1 置顶）
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
 
 -- 2. AI 推演版本表（支持补词重算保留多版本）
 CREATE TABLE beacon_analyses (
@@ -199,12 +224,12 @@ CREATE TABLE settings (
 );
 ```
 
-### 3.2 信标生命周期状态机（对齐真实 `BeaconStatus` 8 态）
+### 3.2 信标生命周期状态机（对齐真实 `BeaconStatus` 9 态）
 
 ```mermaid
 stateDiagram-v2
     [*] --> queued : "Enter 提交（自动 AI 推演开启）"
-    [*] --> ready : "Enter 提交（无 API Key 或手动按需模式）"
+    [*] --> ready : "Enter 提交（无 API Key / 手动模式）或原地「+ 新草稿」"
     [*] --> escalated : "Shift+Enter 逃生舱单向抛射"
 
     queued --> processing : "Worker 领取任务"
@@ -213,21 +238,29 @@ stateDiagram-v2
     processing --> failed : "连续失败或额度熔断"
     failed --> queued : "用户手动重试"
 
-    ready --> ready : "补词重算（version+1）或原位补算"
-    ready --> exported : "存为笔记（写入本地 Markdown）"
-    ready --> archived : "标为已阅（或按 R 标记理解有误）"
-    ready --> expired : "14 天未批阅自动冷归档"
+    ready --> ready : "编辑正文/批注/标签刷新 touched_at 并续期 14 天"
+    ready --> exported : "导出 Markdown 笔记（记录 exported_at/exported_path 并收进抽屉）"
+    ready --> archived : "收进抽屉（或按 R 标记理解有误）"
+    ready --> expired : "连续 14 天未编辑自动静默滑进抽屉"
 
-    archived --> ready : "在全部记录恢复待批阅"
-    expired --> ready : "在全部记录恢复待批阅"
+    archived --> ready : "在抽屉点「移回草稿」"
+    expired --> ready : "在抽屉点「移回草稿」"
+    exported --> ready : "在抽屉点「移回草稿」（保留已导出印记）"
+
+    ready --> trashed : "免弹窗「扔进废纸篓」"
+    archived --> trashed : "免弹窗「扔进废纸篓」"
+    exported --> trashed : "免弹窗「扔进废纸篓」"
+    expired --> trashed : "免弹窗「扔进废纸篓」"
+    trashed --> ready : "在废纸篓点「捡回草稿」或撤销恢复"
+    trashed --> [*] : "彻底清除 / 清空纸篓 / 满 30 天自动物理清理"
 ```
 
 ### 3.3 亮光闸门与代谢调度
-* **亮光闸门（`reveal_gate.rs`）：** 每 60 秒复核一次，并在启动、休眠恢复、保存设置与待阅队列变更时立即重算；仅 `ready` 态记录参与亮灯。
+* **亮光闸门（`reveal_gate.rs` · 逐条点开查看即熄灯）：** 每 60 秒复核一次，并在启动、草稿变更、点开查看、跨区拖入抽屉与保存设置时立即重算；统计 `status = 'ready' AND cluster_id IS NULL AND reviewed_at IS NULL` 的前场未浏览新草稿。仅打开主面板不再全局熄灯，当用户逐条点开浏览、在浮笺翻页经过或将其拖入抽屉/扔进废纸篓直至未浏览新草稿清零时，微光与微点自动熄灭：
   1. **固定时段：** 按本地时间判定（默认 `12:00–13:30`、`18:00–23:00`，支持跨午夜）；
   2. **记录后延迟：** 比较 `created_at <= now - delay`（默认 5 小时，范围 1–24 小时），整理晚于到期则在整理完成瞬间亮灯；
   3. **整理完成即提醒：** 兼容旧版 `alwaysReveal` 回退逻辑。
-* **14 天自然代谢（`metabolism.rs`）：** 应用启动即跑并每 30 分钟扫描，将超时未批阅的 `ready` 记录静默转入 `expired` 并刷新亮光状态。
+* **14 天草稿自然沉降与 30 天废纸篓清理（`metabolism.rs`）：** 应用启动即跑并每 30 分钟扫描，将 `status = 'ready' AND cluster_id IS NULL AND expires_at <= now` 的前场草稿静默转为 `expired`（自动滑入下方抽屉「未分组」，不影响自定义分组内记录），同时物理清理 `trashed_at <= now - 30 天` 的废稿及其本地截图附件。
 
 ---
 
@@ -265,7 +298,7 @@ stateDiagram-v2
 
 ## 6. 演进技术路线（仅列尚未落地的技术增量）
 
-> `v0.1` 至 `v0.2.4` 已落地能力见第 2、3 节当前基线，此处仅规划后续增量（与 [querybeacon_prd.md](querybeacon_prd.md) 第 4 节严格对齐）。
+> `v0.1` 至 `v0.2.5` 已落地能力见第 2、3 节当前基线，此处仅规划后续增量（与 [querybeacon_prd.md](querybeacon_prd.md) 第 4 节严格对齐）。
 
 ### 6.1 `v0.2` 下阶段工程重心（`L4` 轻转场 + `L3-a` 画面显影）
 * **`L4` 同批碎片轻收口与一键转场（第一优先）：** 在主面板支持连续记录多选与手动触发轻汇总命令（复用既有 `LlmClient` 与原话/选区/截图上下文，绝不引入后台录音转写），按模板生成忠于用户原话的追问清单、待确认项或结构化上下文包，一键写入剪贴板并支持事务批量置为 `archived`。
@@ -279,7 +312,7 @@ stateDiagram-v2
 
 ---
 
-## 7. 实际代码目录结构（对齐 `v0.2.4` 仓库）
+## 7. 实际代码目录结构（对齐 `v0.2.5` 仓库）
 
 ```text
 QueryBeacon/
@@ -310,7 +343,7 @@ QueryBeacon/
 │   │   ├── audio.rs                # cpal 专用线程采麦与 16kHz PCM 重采样
 │   │   └── xfyun.rs                # 科大讯飞实时转写签名与流式解析
 │   ├── storage/
-│   │   ├── sqlite.rs               # SQLite WAL 迁移（v1–v3）、查询与删除撤销快照
+│   │   ├── sqlite.rs               # SQLite WAL 迁移（v1–v5）、抽屉分组事务与删除撤销快照
 │   │   ├── attachments.rs          # 图片附件原子落盘与孤儿清理
 │   │   └── credentials.rs          # Windows Credential Manager 密钥托管
 │   └── export/
@@ -325,5 +358,5 @@ QueryBeacon/
         ├── EdgeWindow.tsx          # 右缘停靠耳片与微光提示
         ├── CaptureWindow.tsx       # 悬浮捕获气泡、上下文胶囊与语音录音
         ├── ReviewWindow.tsx        # 主面板二段式顶栏容器、窗口控制与设置浮层
-        └── review/                 # 待批阅、全部记录、详情、批注编辑、居中设置浮层与预设
+        └── review/                 # 草稿、双翼抽屉（DrawerGroupRail / DrawerDetailModal）、详情、批注编辑与设置浮层
 ```

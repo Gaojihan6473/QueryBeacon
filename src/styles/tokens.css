@@ -94,6 +94,121 @@
   --dock-panel-shadow: 0 2px 7px -2px rgba(28, 25, 23, 0.13);
   --dock-panel-shadow-hover: 0 4px 11px -3px rgba(28, 25, 23, 0.19);
 
+  /* 抽屉双翼工作台（2C × C1-B 错层厚纸叠） */
+  --drawer-dot: rgba(28, 25, 23, 0.08);
+  --drawer-rail-bg: rgba(236, 231, 222, 0.28);
+  --drawer-paper-edge: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --drawer-paper-contact: 0 1px 2px rgba(28, 25, 23, 0.08), 0 0.5px 1px rgba(28, 25, 23, 0.05);
+  --drawer-paper-lift: 0 6px 14px -5px rgba(28, 25, 23, 0.11), 0 2px 4px -1px rgba(28, 25, 23, 0.05);
+  --drawer-badge-fg: #ffffff;
+  --drawer-whisper-spine: rgba(28, 25, 23, 0.14);
+  --drawer-whisper-spine-hover: rgba(217, 119, 6, 0.44);
+  --drawer-thumb-ring: rgba(28, 25, 23, 0.08);
+  --drawer-trash-selected-bg: rgba(28, 25, 23, 0.045);
+  --drawer-trash-spine: rgba(28, 25, 23, 0.42);
+  --drawer-trash-armed-bg: rgba(28, 25, 23, 0.048);
+  --drawer-trash-armed-bd: rgba(28, 25, 23, 0.22);
+  --drawer-trash-card-bg: rgba(253, 252, 250, 0.72);
+  --drawer-trash-card-hover: #fdfcfa;
+  --drawer-trash-card-bd: rgba(28, 25, 23, 0.14);
+  /* 未浏览新草稿纸卡（均匀纯色更淡版：仅以轻暖底与柔琥珀边区分） */
+  --drawer-unread-bg: #fdfbf8;
+  --drawer-unread-border: rgba(217, 119, 6, 0.30);
+  --drawer-unread-border-hover: rgba(217, 119, 6, 0.48);
+  --drawer-unread-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 3px rgba(217, 119, 6, 0.08);
+  --drawer-unread-time: #b46914;
+  --scrollbar-thumb: rgba(28, 25, 23, 0.07);
+  --scrollbar-thumb-hover: rgba(28, 25, 23, 0.19);
+
+  --drawer-neutral-base: #f8f6f1;
+  --drawer-neutral-b1: #f0ece4;
+  --drawer-neutral-b2: #e7e2d7;
+  --drawer-neutral-hi: #ffffff;
+  --drawer-neutral-hi-b1: #f7f4ed;
+  --drawer-neutral-hi-b2: #efeae0;
+  --drawer-neutral-bd: rgba(28, 25, 23, 0.13);
+  --drawer-neutral-bd-hi: rgba(28, 25, 23, 0.30);
+  --drawer-neutral-ac: #57534e;
+  --drawer-neutral-glow: rgba(28, 25, 23, 0.10);
+
+  /* 前场草稿专属微散暖白纸叠与暖金分界线 */
+  --drawer-draft-base: #fffdf9;
+  --drawer-draft-b1: #f8f3ea;
+  --drawer-draft-b2: #f1e9dc;
+  --drawer-draft-hi: #ffffff;
+  --drawer-draft-hi-b1: #fdf6e9;
+  --drawer-draft-hi-b2: #f7ebd6;
+  --drawer-draft-bd: rgba(217, 119, 6, 0.24);
+  --drawer-draft-bd-hi: rgba(217, 119, 6, 0.48);
+  --drawer-draft-ac: #b55e04;
+  --drawer-draft-glow: rgba(217, 119, 6, 0.16);
+  --drawer-gold-divider: linear-gradient(90deg, rgba(217, 119, 6, 0.56) 0%, rgba(217, 119, 6, 0.24) 68%, rgba(217, 119, 6, 0.06) 100%);
+
+  --drawer-amber-base: #f9f0df;
+  --drawer-amber-b1: #f3e5cb;
+  --drawer-amber-b2: #ecdbba;
+  --drawer-amber-hi: #fffaf0;
+  --drawer-amber-hi-b1: #fcefd6;
+  --drawer-amber-hi-b2: #f6e2be;
+  --drawer-amber-tint: #fefaf2;
+  --drawer-amber-tint-bd: rgba(196, 112, 14, 0.13);
+  --drawer-amber-bd: rgba(196, 112, 14, 0.22);
+  --drawer-amber-bd-hi: rgba(196, 112, 14, 0.42);
+  --drawer-amber-ac: #b55e04;
+  --drawer-amber-glow: rgba(217, 119, 6, 0.14);
+
+  --drawer-ivory-base: #f5f2ea;
+  --drawer-ivory-b1: #ede8dc;
+  --drawer-ivory-b2: #e4ded0;
+  --drawer-ivory-hi: #ffffff;
+  --drawer-ivory-hi-b1: #f6f2e9;
+  --drawer-ivory-hi-b2: #ede7da;
+  --drawer-ivory-tint: #faf8f3;
+  --drawer-ivory-tint-bd: rgba(68, 60, 52, 0.105);
+  --drawer-ivory-bd: rgba(68, 60, 52, 0.14);
+  --drawer-ivory-bd-hi: rgba(68, 60, 52, 0.34);
+  --drawer-ivory-ac: #44403c;
+  --drawer-ivory-glow: rgba(87, 83, 78, 0.13);
+
+  --drawer-slate-base: #ecf1f6;
+  --drawer-slate-b1: #e0e9f2;
+  --drawer-slate-b2: #d4e0ec;
+  --drawer-slate-hi: #f7fbff;
+  --drawer-slate-hi-b1: #e9f2fb;
+  --drawer-slate-hi-b2: #dce9f6;
+  --drawer-slate-tint: #f7fafd;
+  --drawer-slate-tint-bd: rgba(48, 96, 152, 0.13);
+  --drawer-slate-bd: rgba(48, 96, 152, 0.21);
+  --drawer-slate-bd-hi: rgba(48, 96, 152, 0.42);
+  --drawer-slate-ac: #26568a;
+  --drawer-slate-glow: rgba(59, 110, 165, 0.14);
+
+  --drawer-sage-base: #ecf3ee;
+  --drawer-sage-b1: #dfece4;
+  --drawer-sage-b2: #d3e4da;
+  --drawer-sage-hi: #f6fcf8;
+  --drawer-sage-hi-b1: #e7f4ec;
+  --drawer-sage-hi-b2: #d9ecdf;
+  --drawer-sage-tint: #f7fbf8;
+  --drawer-sage-tint-bd: rgba(42, 104, 86, 0.13);
+  --drawer-sage-bd: rgba(42, 104, 86, 0.21);
+  --drawer-sage-bd-hi: rgba(42, 104, 86, 0.42);
+  --drawer-sage-ac: #215747;
+  --drawer-sage-glow: rgba(47, 111, 94, 0.14);
+
+  --drawer-rose-base: #f7eeeb;
+  --drawer-rose-b1: #efe0db;
+  --drawer-rose-b2: #e7d3cc;
+  --drawer-rose-hi: #fff8f6;
+  --drawer-rose-hi-b1: #faeae5;
+  --drawer-rose-hi-b2: #f3dcd4;
+  --drawer-rose-tint: #fdf8f6;
+  --drawer-rose-tint-bd: rgba(176, 78, 56, 0.13);
+  --drawer-rose-bd: rgba(176, 78, 56, 0.21);
+  --drawer-rose-bd-hi: rgba(176, 78, 56, 0.42);
+  --drawer-rose-ac: #963b27;
+  --drawer-rose-glow: rgba(180, 83, 60, 0.14);
+
   --font-sans: "Inter", "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", monospace;
   --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
@@ -188,4 +303,118 @@
   --dock-panel-border-hover: rgba(255, 255, 255, 0.24);
   --dock-panel-shadow: 0 3px 9px -2px rgba(0, 0, 0, 0.44);
   --dock-panel-shadow-hover: 0 5px 13px -2px rgba(0, 0, 0, 0.58);
+
+  /* 抽屉双翼工作台（2C × C1-B 错层厚纸叠 · 深岩） */
+  --drawer-dot: rgba(255, 255, 255, 0.075);
+  --drawer-rail-bg: rgba(14, 15, 18, 0.42);
+  --drawer-paper-edge: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --drawer-paper-contact: 0 2px 5px rgba(0, 0, 0, 0.34);
+  --drawer-paper-lift: 0 8px 18px -5px rgba(0, 0, 0, 0.50);
+  --drawer-badge-fg: #18181b;
+  --drawer-whisper-spine: rgba(255, 255, 255, 0.14);
+  --drawer-whisper-spine-hover: rgba(245, 158, 11, 0.46);
+  --drawer-thumb-ring: rgba(255, 255, 255, 0.09);
+  --drawer-trash-selected-bg: rgba(255, 255, 255, 0.055);
+  --drawer-trash-spine: rgba(255, 255, 255, 0.44);
+  --drawer-trash-armed-bg: rgba(255, 255, 255, 0.055);
+  --drawer-trash-armed-bd: rgba(255, 255, 255, 0.22);
+  --drawer-trash-card-bg: rgba(34, 35, 39, 0.72);
+  --drawer-trash-card-hover: #27282d;
+  --drawer-trash-card-bd: rgba(255, 255, 255, 0.14);
+  --drawer-unread-bg: #242321;
+  --drawer-unread-border: rgba(245, 158, 11, 0.34);
+  --drawer-unread-border-hover: rgba(245, 158, 11, 0.52);
+  --drawer-unread-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --drawer-unread-time: #eab308;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.08);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.22);
+
+  --drawer-neutral-base: #232429;
+  --drawer-neutral-b1: #1e1f24;
+  --drawer-neutral-b2: #191a1f;
+  --drawer-neutral-hi: #2d2f37;
+  --drawer-neutral-hi-b1: #26282f;
+  --drawer-neutral-hi-b2: #202228;
+  --drawer-neutral-bd: rgba(255, 255, 255, 0.11);
+  --drawer-neutral-bd-hi: rgba(255, 255, 255, 0.28);
+  --drawer-neutral-ac: #d4d4d8;
+  --drawer-neutral-glow: rgba(0, 0, 0, 0.26);
+
+  /* 前场草稿专属微散暖白纸叠与暖金分界线（深岩） */
+  --drawer-draft-base: #282520;
+  --drawer-draft-b1: #221f1a;
+  --drawer-draft-b2: #1c1a16;
+  --drawer-draft-hi: #332e25;
+  --drawer-draft-hi-b1: #2b261e;
+  --drawer-draft-hi-b2: #231f19;
+  --drawer-draft-bd: rgba(245, 158, 11, 0.28);
+  --drawer-draft-bd-hi: rgba(245, 158, 11, 0.52);
+  --drawer-draft-ac: #fbbf24;
+  --drawer-draft-glow: rgba(245, 158, 11, 0.20);
+  --drawer-gold-divider: linear-gradient(90deg, rgba(245, 158, 11, 0.66) 0%, rgba(245, 158, 11, 0.26) 68%, rgba(245, 158, 11, 0.06) 100%);
+
+  --drawer-amber-base: #262118;
+  --drawer-amber-b1: #211c14;
+  --drawer-amber-b2: #1c1811;
+  --drawer-amber-hi: #342c1e;
+  --drawer-amber-hi-b1: #2c2519;
+  --drawer-amber-hi-b2: #241e15;
+  --drawer-amber-tint: #24211b;
+  --drawer-amber-tint-bd: rgba(245, 158, 11, 0.14);
+  --drawer-amber-bd: rgba(245, 158, 11, 0.24);
+  --drawer-amber-bd-hi: rgba(245, 158, 11, 0.46);
+  --drawer-amber-ac: #fbbf24;
+  --drawer-amber-glow: rgba(245, 158, 11, 0.18);
+
+  --drawer-ivory-base: #212227;
+  --drawer-ivory-b1: #1d1e23;
+  --drawer-ivory-b2: #18191e;
+  --drawer-ivory-hi: #2e3038;
+  --drawer-ivory-hi-b1: #272930;
+  --drawer-ivory-hi-b2: #212229;
+  --drawer-ivory-tint: #232429;
+  --drawer-ivory-tint-bd: rgba(255, 255, 255, 0.095);
+  --drawer-ivory-bd: rgba(255, 255, 255, 0.11);
+  --drawer-ivory-bd-hi: rgba(255, 255, 255, 0.32);
+  --drawer-ivory-ac: #e4e4e7;
+  --drawer-ivory-glow: rgba(255, 255, 255, 0.11);
+
+  --drawer-slate-base: #1c222a;
+  --drawer-slate-b1: #181d24;
+  --drawer-slate-b2: #14191f;
+  --drawer-slate-hi: #253140;
+  --drawer-slate-hi-b1: #1f2a37;
+  --drawer-slate-hi-b2: #1a232e;
+  --drawer-slate-tint: #1f2329;
+  --drawer-slate-tint-bd: rgba(96, 165, 250, 0.14);
+  --drawer-slate-bd: rgba(96, 165, 250, 0.24);
+  --drawer-slate-bd-hi: rgba(96, 165, 250, 0.46);
+  --drawer-slate-ac: #93c5fd;
+  --drawer-slate-glow: rgba(96, 165, 250, 0.18);
+
+  --drawer-sage-base: #1a2320;
+  --drawer-sage-b1: #161f1c;
+  --drawer-sage-b2: #121a17;
+  --drawer-sage-hi: #22322c;
+  --drawer-sage-hi-b1: #1d2a25;
+  --drawer-sage-hi-b2: #18231f;
+  --drawer-sage-tint: #1e2422;
+  --drawer-sage-tint-bd: rgba(52, 211, 153, 0.14);
+  --drawer-sage-bd: rgba(52, 211, 153, 0.24);
+  --drawer-sage-bd-hi: rgba(52, 211, 153, 0.46);
+  --drawer-sage-ac: #6ee7b7;
+  --drawer-sage-glow: rgba(52, 211, 153, 0.18);
+
+  --drawer-rose-base: #261e1e;
+  --drawer-rose-b1: #211919;
+  --drawer-rose-b2: #1c1515;
+  --drawer-rose-hi: #352626;
+  --drawer-rose-hi-b1: #2d2020;
+  --drawer-rose-hi-b2: #251a1a;
+  --drawer-rose-tint: #252020;
+  --drawer-rose-tint-bd: rgba(248, 113, 113, 0.14);
+  --drawer-rose-bd: rgba(248, 113, 113, 0.24);
+  --drawer-rose-bd-hi: rgba(248, 113, 113, 0.46);
+  --drawer-rose-ac: #fca5a5;
+  --drawer-rose-glow: rgba(248, 113, 113, 0.18);
 }

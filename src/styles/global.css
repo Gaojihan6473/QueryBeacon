@@ -37,6 +37,12 @@ body,
   background-color: var(--bg-canvas);
 }
 
+.qb-review-sidebar {
+  width: 280px;
+  border-right: 1px solid var(--border-hairline);
+  background-color: var(--bg-sidebar);
+}
+
 .qb-theme-switch,
 .qb-theme-switch *,
 .qb-theme-switch *::before,
@@ -1697,17 +1703,20 @@ body,
   to { opacity: 0; }
 }
 
-/* 自定义轻量滚动条 */
+/* 自定义轻量滚动条（细而轻，不抢纸面视线） */
 ::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 3px;
+  height: 3px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--border-float);
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
 }
 
 /* 主窗口顶栏与设置浮层（方案 A2 精修版） */
@@ -1735,12 +1744,15 @@ body,
 }
 
 .qb-scroll::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 3px;
+  height: 3px;
 }
 .qb-scroll::-webkit-scrollbar-thumb {
-  background: var(--border-input);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
+}
+.qb-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
 }
 .qb-scroll::-webkit-scrollbar-track {
   background: transparent;
@@ -1926,4 +1938,611 @@ body,
 @keyframes qbModalFadeIn {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+
+/* =====================================================================
+ * 抽屉双翼工作台（2C × C1-B 错层厚纸叠 · 清透专属色加亮 · 零嵌套）
+ * ===================================================================== */
+.qb-drawer-dot-grid {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(circle, var(--drawer-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.qb-drawer-rail {
+  width: 312px;
+  background-color: var(--drawer-rail-bg);
+  border-left: 1px solid var(--border-hairline);
+}
+
+.qb-drawer-rail-list {
+  scrollbar-gutter: stable;
+}
+
+.qb-drawer-gold-divider {
+  height: 1px;
+  margin-right: 6px;
+  background: var(--drawer-gold-divider);
+}
+
+.qb-drawer-masonry {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.qb-drawer-masonry-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.qb-drawer-grid-single {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.qb-drawer-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 15px 10px;
+  border-radius: 10px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--drawer-paper-edge), 0 1px 2px rgba(28, 25, 23, 0.04);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease-snappy),
+    border-color 160ms var(--ease-snappy),
+    box-shadow 160ms var(--ease-snappy),
+    transform 160ms var(--ease-snappy),
+    opacity 160ms var(--ease-snappy);
+}
+
+[data-theme="dark"] .qb-drawer-card {
+  box-shadow: var(--drawer-paper-edge), 0 1px 3px rgba(0, 0, 0, 0.24);
+}
+
+.qb-drawer-card[data-palette="amber"] {
+  background-color: var(--drawer-amber-tint);
+  border-color: var(--drawer-amber-tint-bd);
+}
+.qb-drawer-card[data-palette="ivory"] {
+  background-color: var(--drawer-ivory-tint);
+  border-color: var(--drawer-ivory-tint-bd);
+}
+.qb-drawer-card[data-palette="slate"] {
+  background-color: var(--drawer-slate-tint);
+  border-color: var(--drawer-slate-tint-bd);
+}
+.qb-drawer-card[data-palette="sage"] {
+  background-color: var(--drawer-sage-tint);
+  border-color: var(--drawer-sage-tint-bd);
+}
+.qb-drawer-card[data-palette="rose"] {
+  background-color: var(--drawer-rose-tint);
+  border-color: var(--drawer-rose-tint-bd);
+}
+
+/* 新进入「草稿」组且尚未点开查看的轻高亮纸卡（无渐变、无角标，查看后平滑褪回） */
+.qb-drawer-card[data-unread="true"] {
+  background-color: var(--drawer-unread-bg);
+  border-color: var(--drawer-unread-border);
+  box-shadow: var(--drawer-unread-shadow);
+}
+.qb-drawer-card[data-unread="true"]:hover:not([data-dragging="true"]) {
+  border-color: var(--drawer-unread-border-hover);
+  box-shadow: var(--drawer-paper-edge), 0 7px 18px -5px rgba(217, 119, 6, 0.20), 0 2px 4px -1px rgba(28, 25, 23, 0.05);
+}
+[data-theme="dark"] .qb-drawer-card[data-unread="true"]:hover:not([data-dragging="true"]) {
+  box-shadow: var(--drawer-paper-edge), 0 8px 18px -5px rgba(0, 0, 0, 0.52);
+}
+
+.qb-drawer-card:hover:not([data-dragging="true"]) {
+  border-color: var(--border-float);
+  box-shadow: var(--drawer-paper-edge), var(--drawer-paper-lift);
+  transform: translateY(-1.5px);
+}
+
+.qb-drawer-card[data-dragging="true"] {
+  opacity: 0.48;
+}
+
+.qb-drawer-card[data-stack-drop="true"] {
+  border-color: var(--accent-beacon);
+  box-shadow:
+    var(--drawer-paper-edge),
+    0 0 0 2px var(--accent-beacon-bg),
+    0 4px 12px -4px var(--accent-beacon-glow);
+  transform: none;
+}
+
+/* B2-1 去框轻脊：零卡套卡，静息极淡灰脊、悬停轻染暖琥珀 */
+.qb-drawer-whisper-spine {
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 1.5px;
+  border-radius: 9999px;
+  background-color: var(--drawer-whisper-spine);
+  transition: background-color 180ms var(--ease-snappy);
+}
+.qb-drawer-card:hover .qb-drawer-whisper-spine,
+.qb-drawer-card:focus-within .qb-drawer-whisper-spine {
+  background-color: var(--drawer-whisper-spine-hover);
+}
+
+/* B2-1 柔雾微图：静息轻微退隐不抢原话，悬停卡片柔和唤醒清透显影 */
+.qb-drawer-thumb-frame {
+  border: 1px solid var(--drawer-thumb-ring);
+  background-color: var(--bg-subtle);
+}
+.qb-drawer-quiet-thumb {
+  opacity: 0.78;
+  filter: saturate(0.75);
+  transition:
+    opacity 180ms var(--ease-snappy),
+    filter 180ms var(--ease-snappy);
+}
+.qb-drawer-card:hover .qb-drawer-quiet-thumb,
+.qb-drawer-card:focus-within .qb-drawer-quiet-thumb {
+  opacity: 1;
+  filter: saturate(1);
+}
+
+/* 底脚右侧：静息显示已导出印记，悬停无缝切换为极轻复制图标按钮，零遮挡图文 */
+.qb-drawer-foot-idle {
+  transition: opacity 130ms var(--ease-snappy);
+}
+.qb-drawer-card:hover .qb-drawer-foot-idle,
+.qb-drawer-card:focus-within .qb-drawer-foot-idle,
+.qb-drawer-card[data-copied="true"] .qb-drawer-foot-idle {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.qb-drawer-card-copy {
+  opacity: 0;
+  pointer-events: none;
+  color: var(--text-muted);
+  background-color: transparent;
+  transition:
+    opacity 130ms var(--ease-snappy),
+    background-color 130ms var(--ease-snappy),
+    color 130ms var(--ease-snappy);
+}
+.qb-drawer-card-copy:hover,
+.qb-drawer-card-copy:focus-visible {
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+  outline: none;
+}
+.qb-drawer-card-copy[data-copied="true"] {
+  color: var(--accent-save);
+  background-color: var(--accent-save-bg);
+}
+.qb-drawer-card:hover .qb-drawer-card-copy,
+.qb-drawer-card:focus-within .qb-drawer-card-copy,
+.qb-drawer-card-copy[data-copied="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.qb-drawer-highlight {
+  background-color: var(--status-ready-bg);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1.5px;
+}
+
+/* C1-B 错层厚纸叠：各色系局部变量映射（含未归类默认素纸） */
+.qb-drawer-stack[data-palette="neutral"] {
+  --s-base: var(--drawer-neutral-base);
+  --s-b1: var(--drawer-neutral-b1);
+  --s-b2: var(--drawer-neutral-b2);
+  --s-hi: var(--drawer-neutral-hi);
+  --s-hi-b1: var(--drawer-neutral-hi-b1);
+  --s-hi-b2: var(--drawer-neutral-hi-b2);
+  --s-bd: var(--drawer-neutral-bd);
+  --s-bd-hi: var(--drawer-neutral-bd-hi);
+  --s-ac: var(--drawer-neutral-ac);
+  --s-glow: var(--drawer-neutral-glow);
+}
+.qb-drawer-stack[data-palette="amber"] {
+  --s-base: var(--drawer-amber-base);
+  --s-b1: var(--drawer-amber-b1);
+  --s-b2: var(--drawer-amber-b2);
+  --s-hi: var(--drawer-amber-hi);
+  --s-hi-b1: var(--drawer-amber-hi-b1);
+  --s-hi-b2: var(--drawer-amber-hi-b2);
+  --s-bd: var(--drawer-amber-bd);
+  --s-bd-hi: var(--drawer-amber-bd-hi);
+  --s-ac: var(--drawer-amber-ac);
+  --s-glow: var(--drawer-amber-glow);
+}
+.qb-drawer-stack[data-palette="ivory"] {
+  --s-base: var(--drawer-ivory-base);
+  --s-b1: var(--drawer-ivory-b1);
+  --s-b2: var(--drawer-ivory-b2);
+  --s-hi: var(--drawer-ivory-hi);
+  --s-hi-b1: var(--drawer-ivory-hi-b1);
+  --s-hi-b2: var(--drawer-ivory-hi-b2);
+  --s-bd: var(--drawer-ivory-bd);
+  --s-bd-hi: var(--drawer-ivory-bd-hi);
+  --s-ac: var(--drawer-ivory-ac);
+  --s-glow: var(--drawer-ivory-glow);
+}
+.qb-drawer-stack[data-palette="slate"] {
+  --s-base: var(--drawer-slate-base);
+  --s-b1: var(--drawer-slate-b1);
+  --s-b2: var(--drawer-slate-b2);
+  --s-hi: var(--drawer-slate-hi);
+  --s-hi-b1: var(--drawer-slate-hi-b1);
+  --s-hi-b2: var(--drawer-slate-hi-b2);
+  --s-bd: var(--drawer-slate-bd);
+  --s-bd-hi: var(--drawer-slate-bd-hi);
+  --s-ac: var(--drawer-slate-ac);
+  --s-glow: var(--drawer-slate-glow);
+}
+.qb-drawer-stack[data-palette="sage"] {
+  --s-base: var(--drawer-sage-base);
+  --s-b1: var(--drawer-sage-b1);
+  --s-b2: var(--drawer-sage-b2);
+  --s-hi: var(--drawer-sage-hi);
+  --s-hi-b1: var(--drawer-sage-hi-b1);
+  --s-hi-b2: var(--drawer-sage-hi-b2);
+  --s-bd: var(--drawer-sage-bd);
+  --s-bd-hi: var(--drawer-sage-bd-hi);
+  --s-ac: var(--drawer-sage-ac);
+  --s-glow: var(--drawer-sage-glow);
+}
+.qb-drawer-stack[data-palette="draft"] {
+  --s-base: var(--drawer-draft-base);
+  --s-b1: var(--drawer-draft-b1);
+  --s-b2: var(--drawer-draft-b2);
+  --s-hi: var(--drawer-draft-hi);
+  --s-hi-b1: var(--drawer-draft-hi-b1);
+  --s-hi-b2: var(--drawer-draft-hi-b2);
+  --s-bd: var(--drawer-draft-bd);
+  --s-bd-hi: var(--drawer-draft-bd-hi);
+  --s-ac: var(--drawer-draft-ac);
+  --s-glow: var(--drawer-draft-glow);
+}
+.qb-drawer-stack[data-palette="rose"] {
+  --s-base: var(--drawer-rose-base);
+  --s-b1: var(--drawer-rose-b1);
+  --s-b2: var(--drawer-rose-b2);
+  --s-hi: var(--drawer-rose-hi);
+  --s-hi-b1: var(--drawer-rose-hi-b1);
+  --s-hi-b2: var(--drawer-rose-hi-b2);
+  --s-bd: var(--drawer-rose-bd);
+  --s-bd-hi: var(--drawer-rose-bd-hi);
+  --s-ac: var(--drawer-rose-ac);
+  --s-glow: var(--drawer-rose-glow);
+}
+
+.qb-drawer-stack {
+  position: relative;
+  margin-right: 6px;
+  margin-bottom: 5px;
+  cursor: pointer;
+  transition:
+    transform 170ms var(--ease-snappy),
+    opacity 170ms var(--ease-snappy),
+    filter 170ms var(--ease-snappy);
+}
+
+.qb-drawer-stack-layer {
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  pointer-events: none;
+  border: 1px solid var(--s-bd);
+  box-shadow: var(--drawer-paper-contact);
+  transition:
+    background-color 170ms var(--ease-snappy),
+    border-color 170ms var(--ease-snappy),
+    box-shadow 170ms var(--ease-snappy);
+}
+
+.qb-drawer-stack-b2 {
+  z-index: 1;
+  background-color: var(--s-b2);
+  transform: translate(6px, 6px);
+}
+
+.qb-drawer-stack-b1 {
+  z-index: 2;
+  background-color: var(--s-b1);
+  transform: translate(3px, 3px);
+}
+
+/* 前场草稿专属微散活页叠：顶层 0° 严格对齐基准线，底层微角自然错落，与下方规整抽屉厚纸叠一眼区分 */
+.qb-drawer-stack.is-draft-loose {
+  margin-bottom: 7px;
+}
+.qb-drawer-stack.is-draft-loose > .qb-drawer-stack-b1 {
+  transform: translate(1.5px, 3.5px) rotate(1.15deg);
+  transform-origin: center center;
+}
+.qb-drawer-stack.is-draft-loose > .qb-drawer-stack-b2 {
+  transform: translate(-0.5px, 5.5px) rotate(-0.9deg);
+  transform-origin: center center;
+}
+
+.qb-drawer-stack-top {
+  position: relative;
+  z-index: 3;
+  border-radius: 7px;
+  padding: 11px 12px 10px;
+  background-color: var(--s-base);
+  border: 1px solid var(--s-bd);
+  box-shadow: var(--drawer-paper-edge), var(--drawer-paper-contact);
+  transition:
+    background-color 170ms var(--ease-snappy),
+    border-color 170ms var(--ease-snappy),
+    box-shadow 170ms var(--ease-snappy);
+}
+
+/* 悬停态（非拖拽）：整摞作为刚体轻轻上浮 1.5px，层间形状 100% 不变 */
+.qb-drawer-rail-list:not([data-bucket-hover-suppressed]) .qb-drawer-stack:hover:not(.is-drop) {
+  transform: translateY(-1.5px);
+}
+.qb-drawer-rail-list:not([data-bucket-hover-suppressed]) .qb-drawer-stack:hover:not(.is-drop) > .qb-drawer-stack-top {
+  box-shadow: var(--drawer-paper-edge), var(--drawer-paper-lift);
+}
+
+/* 单条记录拖拽时提示接收区。整组换序沿用当前分组的焦点样式。 */
+.qb-drawer-rail-list[data-has-selection="true"]:not([data-card-dragging])
+  .qb-drawer-stack:not(.is-selected):not(.search-miss) {
+  opacity: 0.68;
+  filter: saturate(0.75);
+}
+.qb-drawer-rail-list[data-has-selection="true"]:not([data-card-dragging]):not([data-bucket-hover-suppressed])
+  .qb-drawer-stack:not(.is-selected):not(.search-miss):hover {
+  opacity: 1;
+  filter: saturate(1);
+}
+.qb-drawer-rail-list[data-card-dragging]
+  .qb-drawer-stack:not(.is-drop) {
+  opacity: 0.90;
+  filter: saturate(0.92);
+}
+
+/* 选中态：整摞 3 层同步清透加亮 + 极克制近缘柔影，形状 100% 不变 */
+.qb-drawer-stack.is-selected {
+  filter: drop-shadow(0 3px 7px var(--s-glow));
+}
+.qb-drawer-stack.is-selected > .qb-drawer-stack-top {
+  background-color: var(--s-hi);
+  border-color: var(--s-bd-hi);
+}
+.qb-drawer-stack.is-selected > .qb-drawer-stack-b1 {
+  background-color: var(--s-hi-b1);
+  border-color: var(--s-bd-hi);
+}
+.qb-drawer-stack.is-selected > .qb-drawer-stack-b2 {
+  background-color: var(--s-hi-b2);
+  border-color: var(--s-bd-hi);
+}
+
+/* 拖入悬停态：纯高亮、零缩放、零旋转、零位移、零掰缝 */
+.qb-drawer-stack.is-drop {
+  transform: none !important;
+  opacity: 1 !important;
+  filter: drop-shadow(0 0 6px var(--s-glow)) !important;
+}
+.qb-drawer-stack.is-drop > .qb-drawer-stack-top {
+  background-color: var(--s-hi);
+  border-color: var(--s-ac);
+}
+.qb-drawer-stack.is-drop > .qb-drawer-stack-b1 {
+  background-color: var(--s-hi-b1);
+  border-color: var(--s-ac);
+}
+.qb-drawer-stack.is-drop > .qb-drawer-stack-b2 {
+  background-color: var(--s-hi-b2);
+  border-color: var(--s-ac);
+}
+
+.qb-drawer-group-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.qb-drawer-bucket-slot {
+  position: relative;
+  top: 0;
+  z-index: 1;
+  display: flow-root;
+}
+
+.qb-drawer-bucket-slot[data-reorder-source] {
+  z-index: 0;
+  pointer-events: none;
+}
+
+.qb-drawer-bucket-slot[data-reorder-source] > .qb-drawer-stack {
+  visibility: hidden;
+}
+
+.qb-drawer-reorder-placeholder {
+  position: absolute;
+  inset: 0 6px auto 0;
+  pointer-events: none;
+  border: 1px dashed color-mix(in srgb, var(--accent-beacon) 36%, var(--border-hairline));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent-beacon) 6%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .qb-drawer-group-list[data-reordering] > .qb-drawer-bucket-slot {
+    transition: top 190ms var(--ease-snappy);
+  }
+
+  .qb-drawer-reorder-placeholder {
+    animation: qbDrawerPlaceholderIn 130ms ease-out both;
+  }
+}
+
+@keyframes qbDrawerPlaceholderIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.qb-drawer-stack.search-miss {
+  opacity: 0.30;
+  filter: saturate(0.35);
+}
+.qb-drawer-rail-list:not([data-bucket-hover-suppressed]) .qb-drawer-stack.search-miss:hover {
+  opacity: 0.58;
+  filter: saturate(0.65);
+}
+
+.qb-drawer-stack-actions {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 130ms var(--ease-snappy);
+}
+.qb-drawer-rail-list:not([data-bucket-hover-suppressed]) .qb-drawer-stack:hover .qb-drawer-stack-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .qb-drawer-stack.just-settled {
+    animation: qbDrawerStackSettle 240ms var(--ease-snappy);
+  }
+}
+
+@keyframes qbDrawerStackSettle {
+  0% {
+    transform: translateY(0) scale(1);
+  }
+  42% {
+    transform: translateY(2.5px) scale(0.99);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* 居中暖纸详情浮笺 */
+.qb-drawer-detail-sheet {
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-float);
+  box-shadow: var(--modal-shadow);
+}
+
+/* 右翼底部废纸篓（方案 1：40px 紧凑通栏 · 极细左脊选中 · 拖拽全幅接收热区） */
+.qb-drawer-trash-footer {
+  position: relative;
+  display: flex;
+  height: 40px;
+  width: 100%;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-left: 28px;
+  padding-right: 34px;
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  background-color: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease-snappy),
+    border-color 150ms var(--ease-snappy),
+    color 150ms var(--ease-snappy);
+}
+
+.qb-drawer-trash-footer:hover:not(.is-selected):not(.is-drag-armed):not(.is-drop-over),
+.qb-drawer-trash-footer:focus-visible:not(.is-selected):not(.is-drag-armed):not(.is-drop-over) {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.qb-drawer-trash-footer.is-selected {
+  background-color: var(--drawer-trash-selected-bg);
+  color: var(--text-primary);
+}
+
+.qb-drawer-trash-footer.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 11px;
+  bottom: 11px;
+  width: 2.5px;
+  border-radius: 0 999px 999px 0;
+  background-color: var(--drawer-trash-spine);
+}
+
+.qb-drawer-trash-footer.is-drag-armed {
+  border-top: 1px dashed var(--drawer-trash-armed-bd);
+  background-color: var(--drawer-trash-armed-bg);
+  color: var(--text-secondary);
+}
+
+.qb-drawer-trash-footer.is-drop-over {
+  border-top: 1px dashed var(--status-failed-border);
+  background-color: var(--status-failed-bg);
+  color: var(--accent-challenge);
+  font-weight: 600;
+}
+
+.qb-drawer-trash-footer.is-drag-armed::before,
+.qb-drawer-trash-footer.is-drop-over::before {
+  display: none;
+}
+
+/* 废纸篓同台褪色虚线纸卡 */
+.qb-drawer-trash-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 15px 10px;
+  border-radius: 10px;
+  background-color: var(--drawer-trash-card-bg);
+  border: 1px dashed var(--drawer-trash-card-bd);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease-snappy),
+    border-color 160ms var(--ease-snappy),
+    box-shadow 160ms var(--ease-snappy),
+    transform 160ms var(--ease-snappy);
+}
+
+.qb-drawer-trash-card:hover {
+  background-color: var(--drawer-trash-card-hover);
+  border-color: var(--border-float);
+  box-shadow: var(--drawer-paper-lift);
+  transform: translateY(-1px);
+}
+
+.qb-drawer-trash-card-actions {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 130ms var(--ease-snappy);
+}
+
+.qb-drawer-trash-card:hover .qb-drawer-trash-card-actions {
+  opacity: 1;
+  pointer-events: auto;
 }

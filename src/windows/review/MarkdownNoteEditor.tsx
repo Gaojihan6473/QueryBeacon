@@ -3,7 +3,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getNoteLines, NoteMarkdownPreview, type NoteLine } from "./NoteMarkdownPreview";
 import { useAutosavedText } from "./useAutosavedText";
 
-const placeholder = "写下你的想法、反驳或延伸（支持 Markdown，存笔记时自动带上）…";
+const placeholder = "添加批注（支持 Markdown）…";
 
 function lineAt(lines: NoteLine[], offset: number) {
   for (let i = lines.length - 1; i >= 0; i--) {

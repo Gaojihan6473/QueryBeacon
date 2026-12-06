@@ -44,6 +44,7 @@ interface QuestionDetailContentProps {
   onSaveTags?: (tags: string[], undoInfo?: TagSaveUndoInfo) => Promise<void>;
   activeTags?: string[];
   onClickTag?: (tag: string) => void;
+  readOnly?: boolean;
 }
 
 const CONTEXT_COLLAPSE_THRESHOLD = 110;
@@ -128,6 +129,7 @@ export function QuestionDetailContent({
   onSaveTags,
   activeTags = [],
   onClickTag,
+  readOnly = false,
 }: QuestionDetailContentProps) {
   const [showFullContext, setShowFullContext] = useState(false);
   const imageKey = imagePath ? `${recordKey}:${imagePath}` : null;
@@ -374,7 +376,7 @@ export function QuestionDetailContent({
   };
 
   const hasLeadingMeta = Boolean(metaPrefix || flagBadge);
-  const hasTagControls = topicTags.length > 0 || Boolean(onSaveTags);
+  const hasTagControls = topicTags.length > 0 || (!readOnly && Boolean(onSaveTags));
 
   const renderLeadingMeta = () => (
     <>
@@ -398,10 +400,16 @@ export function QuestionDetailContent({
       {/* 正文、标签和捕获上下文 */}
       <div className="flex flex-col">
         {/* L1：绝对主视觉 —— 用户自己的原始想法 */}
-        <BeaconTextEditor
-          title={primaryTitle}
-          onSave={(text) => onSaveBeaconText(recordKey, text)}
-        />
+        {readOnly ? (
+          <div className="text-[21px] font-semibold leading-[1.45] tracking-[-0.015em] whitespace-pre-wrap text-[var(--text-primary)] opacity-80">
+            {primaryTitle}
+          </div>
+        ) : (
+          <BeaconTextEditor
+            title={primaryTitle}
+            onSave={(text) => onSaveBeaconText(recordKey, text)}
+          />
+        )}
 
         {(hasLeadingMeta || hasTagControls) && (
           <div
@@ -419,14 +427,14 @@ export function QuestionDetailContent({
 
             {topicTags.map((tag) => {
               const isActive = activeTagSet.has(tag.trim().toLowerCase());
-              return onClickTag ? (
+              return onClickTag && !readOnly ? (
                 <button
                   key={tag}
                   type="button"
                   data-topic-tag={tag}
                   data-active={isActive ? "true" : "false"}
                   aria-pressed={isActive}
-                  title={isActive ? `取消按「${tag}」筛选` : `在全部记录中按「${tag}」筛选`}
+                  title={isActive ? `取消按「${tag}」筛选` : `在抽屉中按「${tag}」筛选`}
                   onClick={() => onClickTag(tag)}
                   className="qb-read-tag"
                 >
@@ -440,7 +448,7 @@ export function QuestionDetailContent({
               );
             })}
 
-            {onSaveTags && (
+            {!readOnly && onSaveTags && (
               <button
                 ref={tagTriggerRef}
                 type="button"
@@ -744,12 +752,23 @@ export function QuestionDetailContent({
         )}
 
         {/* L3：个人想法 / 批注（大块安静白纸手写区，始终排在 AI 之前） */}
-        {onSaveUserNote && (
-          <MarkdownNoteEditor
-            value={userNote ?? ""}
-            onSave={onSaveUserNote}
-            onOpenLink={onOpenAnchor}
-          />
+        {readOnly ? (
+          userNote?.trim() ? (
+            <div
+              className="mt-5 text-[14px] leading-[1.7] whitespace-pre-wrap opacity-80"
+              style={{ color: "var(--text-primary)" }}
+            >
+              {userNote}
+            </div>
+          ) : null
+        ) : (
+          onSaveUserNote && (
+            <MarkdownNoteEditor
+              value={userNote ?? ""}
+              onSave={onSaveUserNote}
+              onOpenLink={onOpenAnchor}
+            />
+          )
         )}
       </div>
     </div>

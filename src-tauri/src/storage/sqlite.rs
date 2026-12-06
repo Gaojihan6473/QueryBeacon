@@ -1,7 +1,8 @@
 use crate::models::{
-    classify_input_mode, normalize_topic_tags, AnalysisOutput, AppSettings, BeaconRecordItem,
-    CaptureSessionContext, DiscardReason, PerspectiveModule, QueuedBeacon, ReviewCardItem,
-    TelemetrySummary, MAX_USER_TOPIC_TAGS,
+    classify_input_mode, normalize_drawer_group_name, normalize_drawer_group_palette,
+    normalize_topic_tags, AnalysisOutput, AppSettings, BeaconRecordItem, CaptureSessionContext,
+    DiscardReason, DrawerGroupItem, PerspectiveModule, QueuedBeacon, ReviewCardItem,
+    TelemetrySummary, DRAWER_GROUP_PALETTES, MAX_USER_TOPIC_TAGS,
 };
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
@@ -14,6 +15,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const BEACON_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+const TRASH_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const DRAWER_UNFILED_SORT_ORDER_KEY: &str = "drawer_unfiled_sort_order";
 pub const DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
@@ -28,6 +31,8 @@ pub enum StorageError {
     NotFound,
     #[error("当前没有可撤销的删除")]
     DeleteUndoUnavailable,
+    #[error("{0}")]
+    Validation(String),
 }
 
 struct DeletedBeacon {
@@ -187,6 +192,55 @@ impl Database {
             )?;
         }
 
+        if current_version < 4 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE beacons ADD COLUMN touched_at INTEGER;
+                ALTER TABLE beacons ADD COLUMN exported_at INTEGER;
+                ALTER TABLE beacons ADD COLUMN exported_path TEXT;
+                ALTER TABLE beacons ADD COLUMN trashed_at INTEGER;
+                ALTER TABLE beacons ADD COLUMN pre_trash_status TEXT;
+                UPDATE beacons
+                   SET touched_at = COALESCE(reviewed_at, analyzed_at, created_at)
+                 WHERE touched_at IS NULL;
+                UPDATE beacons
+                   SET exported_at = COALESCE(reviewed_at, created_at)
+                 WHERE status = 'exported' AND exported_at IS NULL;
+                CREATE INDEX IF NOT EXISTS idx_beacons_status_trashed
+                    ON beacons(status, trashed_at);
+                COMMIT;",
+            )?;
+
+            let now = Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+                params![now],
+            )?;
+        }
+
+        if current_version < 5 {
+            conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE IF NOT EXISTS drawer_groups (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name        TEXT NOT NULL,
+                    palette     TEXT NOT NULL DEFAULT 'amber',
+                    sort_order  INTEGER NOT NULL DEFAULT 0,
+                    created_at  INTEGER NOT NULL,
+                    updated_at  INTEGER NOT NULL
+                );
+                ALTER TABLE beacons ADD COLUMN group_locked INTEGER NOT NULL DEFAULT 0;
+                CREATE INDEX IF NOT EXISTS idx_beacons_cluster ON beacons(cluster_id);
+                COMMIT;",
+            )?;
+
+            let now = Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+                params![now],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -214,12 +268,18 @@ impl Database {
         let expires_at = now + BEACON_TTL_MS;
         let input_mode = classify_input_mode(raw_input);
 
+        let initial_reviewed_at = if status == "escalated" {
+            Some(now)
+        } else {
+            None
+        };
+
         conn.execute(
             "INSERT INTO beacons (
                 uuid, raw_input, input_mode, context_source, context_text, image_path,
                 source_app, source_title, source_anchor, status, discard_reason, cluster_id,
-                created_at, analyzed_at, reviewed_at, expires_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, NULL, NULL, ?12)",
+                created_at, touched_at, analyzed_at, reviewed_at, expires_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?11, NULL, ?12, ?13)",
             params![
                 uuid,
                 raw_input,
@@ -232,8 +292,36 @@ impl Database {
                 ctx.source_anchor,
                 status,
                 now,
+                initial_reviewed_at,
                 expires_at,
             ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// 在主面板「草稿」栏原地新建一张纯草稿，默认不进入自动 AI 排队，随时可手动生成线索。
+    pub fn create_blank_draft(
+        &self,
+        uuid: &str,
+        raw_input: &str,
+        user_note: Option<&str>,
+    ) -> Result<i64, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let expires_at = now + BEACON_TTL_MS;
+        let trimmed = raw_input.trim();
+        let note_value = user_note
+            .map(str::to_string)
+            .filter(|value| !value.trim().is_empty());
+        let input_mode = classify_input_mode(trimmed);
+
+        conn.execute(
+            "INSERT INTO beacons (
+                uuid, raw_input, input_mode, context_source, context_text, image_path,
+                source_app, source_title, source_anchor, status, discard_reason, cluster_id,
+                user_note, created_at, touched_at, analyzed_at, reviewed_at, expires_at
+            ) VALUES (?1, ?2, ?3, 'none', NULL, NULL, '', '', NULL, 'ready', NULL, NULL, ?4, ?5, ?5, NULL, ?5, ?6)",
+            params![uuid, trimmed, input_mode, note_value, now, expires_at],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -518,7 +606,7 @@ impl Database {
     pub fn retry_single_beacon(&self, beacon_id: i64) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let affected = conn.execute(
-            "UPDATE beacons SET status = 'queued', discard_reason = NULL, reviewed_at = NULL WHERE id = ?1",
+            "UPDATE beacons SET status = 'queued', discard_reason = NULL WHERE id = ?1",
             params![beacon_id],
         )?;
         if affected == 0 {
@@ -533,8 +621,18 @@ impl Database {
         let next_expires_at = now + BEACON_TTL_MS;
         let next_status = "ready";
         let affected = conn.execute(
-            "UPDATE beacons SET status = ?1, discard_reason = NULL, reviewed_at = NULL, expires_at = ?2 WHERE id = ?3",
-            params![next_status, next_expires_at, beacon_id],
+            "UPDATE beacons
+             SET status = ?1,
+                 cluster_id = NULL,
+                 group_locked = 0,
+                 discard_reason = NULL,
+                 reviewed_at = NULL,
+                 trashed_at = NULL,
+                 pre_trash_status = NULL,
+                 touched_at = ?2,
+                 expires_at = ?3
+             WHERE id = ?4",
+            params![next_status, now, next_expires_at, beacon_id],
         )?;
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -542,11 +640,53 @@ impl Database {
         Ok(next_status.to_string())
     }
 
+    /// 将抽屉（「未分组」或自定义分组）记录移回前场「草稿」：
+    /// 重置为 ready 并续期 14 天，保留已有已读态避免重新亮灯。
+    pub fn move_beacon_to_draft(&self, beacon_id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
+        let affected = conn.execute(
+            "UPDATE beacons
+             SET status = CASE
+                    WHEN status IN ('queued', 'processing', 'failed') THEN status
+                    ELSE 'ready'
+                 END,
+                 cluster_id = NULL,
+                 group_locked = 0,
+                 discard_reason = NULL,
+                 reviewed_at = COALESCE(reviewed_at, ?1),
+                 trashed_at = NULL,
+                 pre_trash_status = NULL,
+                 touched_at = ?1,
+                 expires_at = ?2
+             WHERE id = ?3",
+            params![now, next_expires_at, beacon_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn update_beacon_text(&self, beacon_id: i64, raw_input: &str) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
         let affected = conn.execute(
-            "UPDATE beacons SET raw_input = ?1, input_mode = ?2 WHERE id = ?3",
-            params![raw_input, classify_input_mode(raw_input), beacon_id],
+            "UPDATE beacons
+             SET raw_input = ?1,
+                 input_mode = ?2,
+                 touched_at = ?3,
+                 expires_at = CASE WHEN status = 'ready' THEN ?4 ELSE expires_at END
+             WHERE id = ?5",
+            params![
+                raw_input,
+                classify_input_mode(raw_input),
+                now,
+                next_expires_at,
+                beacon_id
+            ],
         )?;
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -560,14 +700,20 @@ impl Database {
         user_note: &str,
     ) -> Result<Option<String>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
         let value = if user_note.trim().is_empty() {
             None
         } else {
             Some(user_note.to_string())
         };
         let affected = conn.execute(
-            "UPDATE beacons SET user_note = ?1 WHERE id = ?2",
-            params![value, beacon_id],
+            "UPDATE beacons
+             SET user_note = ?1,
+                 touched_at = ?2,
+                 expires_at = CASE WHEN status = 'ready' THEN ?3 ELSE expires_at END
+             WHERE id = ?4",
+            params![value, now, next_expires_at, beacon_id],
         )?;
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -581,11 +727,17 @@ impl Database {
         tags: &[String],
     ) -> Result<Vec<String>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
         let normalized = normalize_topic_tags(tags, MAX_USER_TOPIC_TAGS);
         let tags_json = serde_json::to_string(&normalized)?;
         let affected = conn.execute(
-            "UPDATE beacons SET custom_tags_json = ?1 WHERE id = ?2",
-            params![tags_json, beacon_id],
+            "UPDATE beacons
+             SET custom_tags_json = ?1,
+                 touched_at = ?2,
+                 expires_at = CASE WHEN status = 'ready' THEN ?3 ELSE expires_at END
+             WHERE id = ?4",
+            params![tags_json, now, next_expires_at, beacon_id],
         )?;
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -658,10 +810,10 @@ impl Database {
              SET status = 'queued',
                  pending_hint = ?1,
                  discard_reason = NULL,
-                 reviewed_at = NULL,
-                 expires_at = ?2
-             WHERE id = ?3",
-            params![hint_value, next_expires_at, beacon_id],
+                 touched_at = ?2,
+                 expires_at = ?3
+             WHERE id = ?4",
+            params![hint_value, now, next_expires_at, beacon_id],
         )?;
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -680,7 +832,7 @@ impl Database {
         let changed = conn.execute(
             "UPDATE beacons
              SET status = 'expired'
-             WHERE status = 'ready' AND expires_at <= ?1",
+             WHERE status = 'ready' AND cluster_id IS NULL AND expires_at <= ?1",
             params![now],
         )?;
         Ok(changed)
@@ -813,9 +965,10 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT
-                b.id, b.uuid, b.status, b.discard_reason, b.raw_input, b.user_note,
+                b.id, b.uuid, b.status, b.discard_reason, b.cluster_id, b.raw_input, b.user_note,
                 b.context_source, b.context_text, b.image_path, b.source_app, b.source_title,
-                b.source_anchor, b.created_at, b.analyzed_at, b.reviewed_at,
+                b.source_anchor, b.created_at, COALESCE(b.touched_at, b.created_at),
+                b.analyzed_at, b.reviewed_at, b.exported_at, b.exported_path, b.trashed_at,
                 a.restored_question, a.hook_sentence, a.core_insights_json,
                 a.modules_json, COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
              FROM beacons b
@@ -825,6 +978,7 @@ impl Database {
                 ORDER BY a2.version DESC
                 LIMIT 1
              )
+             WHERE b.status != 'trashed'
              ORDER BY b.created_at DESC",
         )?;
 
@@ -836,14 +990,187 @@ impl Database {
         Ok(result)
     }
 
+    pub fn list_trashed_records(&self) -> Result<Vec<BeaconRecordItem>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                b.id, b.uuid, b.status, b.discard_reason, b.cluster_id, b.raw_input, b.user_note,
+                b.context_source, b.context_text, b.image_path, b.source_app, b.source_title,
+                b.source_anchor, b.created_at, COALESCE(b.touched_at, b.created_at),
+                b.analyzed_at, b.reviewed_at, b.exported_at, b.exported_path, b.trashed_at,
+                a.restored_question, a.hook_sentence, a.core_insights_json,
+                a.modules_json, COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
+             FROM beacons b
+             LEFT JOIN beacon_analyses a ON a.id = (
+                SELECT a2.id FROM beacon_analyses a2
+                WHERE a2.beacon_id = b.id
+                ORDER BY a2.version DESC
+                LIMIT 1
+             )
+             WHERE b.status = 'trashed'
+             ORDER BY COALESCE(b.trashed_at, b.created_at) DESC",
+        )?;
+
+        let rows = stmt.query_map([], map_record_row)?;
+        let mut result = Vec::new();
+        for item in rows {
+            result.push(item?);
+        }
+        Ok(result)
+    }
+
+    pub fn trash_beacon(&self, beacon_id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let affected = conn.execute(
+            "UPDATE beacons
+             SET pre_trash_status = CASE
+                    WHEN status = 'trashed' THEN pre_trash_status
+                    WHEN status = 'processing' THEN 'queued'
+                    ELSE status
+                 END,
+                 status = 'trashed',
+                 trashed_at = ?1
+             WHERE id = ?2",
+            params![now, beacon_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// 撤销「扔纸篓」，恢复到扔进前的原位置；返回是否需要重新唤醒推理队列。
+    pub fn undo_trash_beacon(&self, beacon_id: i64) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
+        let prev: Option<Option<String>> = conn
+            .query_row(
+                "SELECT pre_trash_status FROM beacons WHERE id = ?1 AND status = 'trashed'",
+                params![beacon_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(prev_status_opt) = prev else {
+            return Err(StorageError::NotFound);
+        };
+        let target_status = prev_status_opt
+            .filter(|s| !s.trim().is_empty() && s != "trashed")
+            .unwrap_or_else(|| "ready".to_string());
+        let target_status = if target_status == "processing" {
+            "queued".to_string()
+        } else {
+            target_status
+        };
+        conn.execute(
+            "UPDATE beacons
+             SET status = ?1,
+                 trashed_at = NULL,
+                 pre_trash_status = NULL,
+                 touched_at = CASE WHEN ?1 = 'ready' THEN ?2 ELSE touched_at END,
+                 expires_at = CASE WHEN ?1 = 'ready' THEN ?3 ELSE expires_at END
+             WHERE id = ?4",
+            params![target_status, now, next_expires_at, beacon_id],
+        )?;
+        Ok(target_status == "queued")
+    }
+
+    /// 从废纸篓捡回草稿：统一回到「草稿」组（已浏览态，不误触发未读提醒）并续满 14 天保鲜期。
+    pub fn restore_from_trash(&self, beacon_id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let next_expires_at = now + BEACON_TTL_MS;
+        let affected = conn.execute(
+            "UPDATE beacons
+             SET status = 'ready',
+                 discard_reason = NULL,
+                 cluster_id = NULL,
+                 group_locked = 0,
+                 reviewed_at = COALESCE(reviewed_at, ?1),
+                 trashed_at = NULL,
+                 pre_trash_status = NULL,
+                 touched_at = ?1,
+                 expires_at = ?2
+             WHERE id = ?3 AND status = 'trashed'",
+            params![now, next_expires_at, beacon_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn permanently_delete_beacon(
+        &self,
+        beacon_id: i64,
+    ) -> Result<Option<String>, StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let image_path: Option<String> = tx
+            .query_row(
+                "SELECT image_path FROM beacons WHERE id = ?1",
+                params![beacon_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let affected = tx.execute("DELETE FROM beacons WHERE id = ?1", params![beacon_id])?;
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        tx.commit()?;
+        Ok(image_path.filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn empty_trash(&self) -> Result<(usize, Vec<String>), StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let images = {
+            let mut stmt = tx.prepare(
+                "SELECT image_path FROM beacons
+                 WHERE status = 'trashed' AND image_path IS NOT NULL AND image_path != ''",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let removed = tx.execute("DELETE FROM beacons WHERE status = 'trashed'", [])?;
+        tx.commit()?;
+        Ok((removed, images))
+    }
+
+    pub fn purge_expired_trash(&self) -> Result<(usize, Vec<String>), StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let cutoff = Utc::now().timestamp_millis() - TRASH_TTL_MS;
+        let tx = conn.transaction()?;
+        let images = {
+            let mut stmt = tx.prepare(
+                "SELECT image_path FROM beacons
+                 WHERE status = 'trashed'
+                   AND COALESCE(trashed_at, created_at) <= ?1
+                   AND image_path IS NOT NULL AND image_path != ''",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let removed = tx.execute(
+            "DELETE FROM beacons
+             WHERE status = 'trashed' AND COALESCE(trashed_at, created_at) <= ?1",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok((removed, images))
+    }
+
     pub fn get_record_by_id(&self, beacon_id: i64) -> Result<BeaconRecordItem, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let item = conn
             .query_row(
                 "SELECT
-                    b.id, b.uuid, b.status, b.discard_reason, b.raw_input, b.user_note,
+                    b.id, b.uuid, b.status, b.discard_reason, b.cluster_id, b.raw_input, b.user_note,
                     b.context_source, b.context_text, b.image_path, b.source_app, b.source_title,
-                    b.source_anchor, b.created_at, b.analyzed_at, b.reviewed_at,
+                    b.source_anchor, b.created_at, COALESCE(b.touched_at, b.created_at),
+                    b.analyzed_at, b.reviewed_at, b.exported_at, b.exported_path, b.trashed_at,
                     a.restored_question, a.hook_sentence, a.core_insights_json,
                     a.modules_json, COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
                  FROM beacons b
@@ -861,6 +1188,301 @@ impl Database {
         item.ok_or(StorageError::NotFound)
     }
 
+    pub fn get_drawer_unfiled_sort_order(&self) -> Result<Option<i64>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![DRAWER_UNFILED_SORT_ORDER_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|value| serde_json::from_str::<i64>(&value).ok()))
+    }
+
+    pub fn list_drawer_groups(&self) -> Result<Vec<DrawerGroupItem>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, palette, sort_order, created_at, updated_at
+             FROM drawer_groups
+             ORDER BY sort_order ASC, updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], map_drawer_group_row)?;
+        let mut groups = Vec::new();
+        for row in rows {
+            groups.push(row?);
+        }
+        Ok(groups)
+    }
+
+    pub fn create_drawer_group(
+        &self,
+        name: &str,
+        palette: Option<&str>,
+        beacon_ids: &[i64],
+    ) -> Result<DrawerGroupItem, StorageError> {
+        let cleaned_name = normalize_drawer_group_name(name)
+            .map_err(|msg| StorageError::Validation(msg.to_string()))?;
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let tx = conn.transaction()?;
+
+        let resolved_palette = match palette {
+            Some(raw) => normalize_drawer_group_palette(Some(raw)),
+            None => {
+                let count: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM drawer_groups", [], |row| row.get(0))?;
+                DRAWER_GROUP_PALETTES[(count.max(0) as usize) % DRAWER_GROUP_PALETTES.len()]
+            }
+        };
+
+        let min_group_order: Option<i64> =
+            tx.query_row("SELECT MIN(sort_order) FROM drawer_groups", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })?;
+        let unfiled_order: Option<i64> = tx
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![DRAWER_UNFILED_SORT_ORDER_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|value| serde_json::from_str::<i64>(&value).ok());
+        let next_sort_order: i64 = match (min_group_order, unfiled_order) {
+            (Some(min_group), Some(unfiled)) => min_group.min(unfiled) - 1,
+            (Some(min_group), None) => min_group - 1,
+            (None, Some(unfiled)) => unfiled - 1,
+            (None, None) => 0,
+        };
+
+        tx.execute(
+            "INSERT INTO drawer_groups (name, palette, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![cleaned_name, resolved_palette, next_sort_order, now],
+        )?;
+        let group_id = tx.last_insert_rowid();
+
+        let mut seen = HashSet::new();
+        for &beacon_id in beacon_ids {
+            if !seen.insert(beacon_id) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE beacons
+                 SET cluster_id = ?1,
+                     group_locked = 1,
+                     reviewed_at = COALESCE(reviewed_at, ?2),
+                     status = CASE
+                         WHEN status IN ('ready', 'failed') THEN 'archived'
+                         ELSE status
+                     END
+                 WHERE id = ?3",
+                params![group_id, now, beacon_id],
+            )?;
+        }
+
+        let created = tx.query_row(
+            "SELECT id, name, palette, sort_order, created_at, updated_at
+             FROM drawer_groups WHERE id = ?1",
+            params![group_id],
+            map_drawer_group_row,
+        )?;
+        tx.commit()?;
+        Ok(created)
+    }
+
+    pub fn rename_drawer_group(
+        &self,
+        group_id: i64,
+        name: &str,
+    ) -> Result<DrawerGroupItem, StorageError> {
+        let cleaned_name = normalize_drawer_group_name(name)
+            .map_err(|msg| StorageError::Validation(msg.to_string()))?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let affected = conn.execute(
+            "UPDATE drawer_groups SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cleaned_name, now, group_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        conn.query_row(
+            "SELECT id, name, palette, sort_order, created_at, updated_at
+             FROM drawer_groups WHERE id = ?1",
+            params![group_id],
+            map_drawer_group_row,
+        )
+        .map_err(StorageError::from)
+    }
+
+    pub fn delete_drawer_group(&self, group_id: i64) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM drawer_groups WHERE id = ?1",
+                params![group_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::NotFound);
+        }
+        tx.execute(
+            "UPDATE beacons
+             SET cluster_id = NULL,
+                 group_locked = 0,
+                 status = CASE
+                     WHEN status IN ('ready', 'failed') THEN 'archived'
+                     ELSE status
+                 END
+             WHERE cluster_id = ?1",
+            params![group_id],
+        )?;
+        tx.execute("DELETE FROM drawer_groups WHERE id = ?1", params![group_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn move_beacon_to_group(
+        &self,
+        beacon_id: i64,
+        group_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let tx = conn.transaction()?;
+        if let Some(gid) = group_id {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM drawer_groups WHERE id = ?1",
+                    params![gid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StorageError::NotFound);
+            }
+        }
+        let affected = if group_id.is_some() {
+            tx.execute(
+                "UPDATE beacons
+                 SET cluster_id = ?1,
+                     group_locked = 1,
+                     reviewed_at = COALESCE(reviewed_at, ?2),
+                     status = CASE
+                         WHEN status IN ('ready', 'failed') THEN 'archived'
+                         ELSE status
+                     END
+                 WHERE id = ?3",
+                params![group_id, now, beacon_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE beacons
+                 SET cluster_id = NULL,
+                     group_locked = 1,
+                     reviewed_at = COALESCE(reviewed_at, ?1),
+                     status = CASE
+                         WHEN status IN ('ready', 'failed') THEN 'archived'
+                         ELSE status
+                     END
+                 WHERE id = ?2",
+                params![now, beacon_id],
+            )?
+        };
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+        if let Some(gid) = group_id {
+            tx.execute(
+                "UPDATE drawer_groups SET updated_at = ?1 WHERE id = ?2",
+                params![now, gid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reorder_drawer_groups(&self, group_ids: &[Option<i64>]) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let existing_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM drawer_groups ORDER BY sort_order ASC, updated_at DESC, id DESC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+
+        let existing_set: HashSet<i64> = existing_ids.iter().copied().collect();
+        let mut seen_groups = HashSet::with_capacity(existing_ids.len());
+        let mut seen_unfiled = false;
+        let mut final_order: Vec<Option<i64>> = Vec::with_capacity(existing_ids.len() + 1);
+
+        for &bucket in group_ids {
+            match bucket {
+                None => {
+                    if !seen_unfiled {
+                        seen_unfiled = true;
+                        final_order.push(None);
+                    }
+                }
+                Some(gid) => {
+                    if existing_set.contains(&gid) && seen_groups.insert(gid) {
+                        final_order.push(Some(gid));
+                    }
+                }
+            }
+        }
+        if !seen_unfiled {
+            let existing_unfiled: Option<i64> = tx
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key = ?1",
+                    params![DRAWER_UNFILED_SORT_ORDER_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|value| serde_json::from_str::<i64>(&value).ok());
+            if existing_unfiled.is_none() {
+                final_order.insert(0, None);
+            } else {
+                final_order.push(None);
+            }
+        }
+        for gid in existing_ids {
+            if seen_groups.insert(gid) {
+                final_order.push(Some(gid));
+            }
+        }
+
+        for (index, bucket) in final_order.into_iter().enumerate() {
+            match bucket {
+                None => {
+                    tx.execute(
+                        "INSERT INTO settings (key, value_json)
+                         VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                        params![DRAWER_UNFILED_SORT_ORDER_KEY, (index as i64).to_string()],
+                    )?;
+                }
+                Some(gid) => {
+                    tx.execute(
+                        "UPDATE drawer_groups SET sort_order = ?1 WHERE id = ?2",
+                        params![index as i64, gid],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn count_ready_beacons(&self) -> Result<usize, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let count: i64 = conn.query_row(
@@ -871,15 +1493,38 @@ impl Database {
         Ok(count.max(0) as usize)
     }
 
-    pub fn count_ready_beacons_by_age(
+    /// 标记指定草稿已被用户点开查看（幂等：已标记过则跳过写入）。
+    pub fn mark_beacon_viewed(&self, beacon_id: i64) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let now = Utc::now().timestamp_millis();
+        let affected = conn.execute(
+            "UPDATE beacons SET reviewed_at = ?1 WHERE id = ?2 AND reviewed_at IS NULL",
+            params![now, beacon_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn count_unseen_ready_beacons(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM beacons
+             WHERE status = 'ready' AND cluster_id IS NULL AND reviewed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn count_unseen_ready_beacons_by_age(
         &self,
         cutoff_ms: i64,
     ) -> Result<(usize, usize), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let counts = conn.query_row(
             "SELECT COUNT(*), COUNT(CASE WHEN created_at <= ?1 THEN 1 END)
-             FROM beacons WHERE status = 'ready'",
-            [cutoff_ms],
+             FROM beacons
+             WHERE status = 'ready' AND cluster_id IS NULL AND reviewed_at IS NULL",
+            params![cutoff_ms],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok(counts)
@@ -887,7 +1532,7 @@ impl Database {
 
     pub fn list_ready_cards(&self) -> Result<Vec<ReviewCardItem>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        query_cards_by_status(&conn, "ready", "b.created_at DESC, b.id DESC")
+        query_draft_cards(&conn, "b.created_at DESC, b.id DESC")
     }
 
     pub fn get_ready_card_by_id(&self, beacon_id: i64) -> Result<ReviewCardItem, StorageError> {
@@ -895,9 +1540,10 @@ impl Database {
         let item = conn
             .query_row(
                 "SELECT
-                    b.id, b.uuid, b.raw_input, b.user_note, b.context_source, b.context_text,
+                    b.id, b.uuid, b.status, b.raw_input, b.user_note, b.context_source, b.context_text,
                     b.image_path, b.source_app, b.source_title, b.source_anchor, b.created_at,
-                    b.analyzed_at, b.reviewed_at, a.restored_question, a.hook_sentence,
+                    COALESCE(b.touched_at, b.created_at), b.analyzed_at, b.reviewed_at,
+                    b.exported_at, b.exported_path, a.restored_question, a.hook_sentence,
                     a.core_insights_json, a.modules_json,
                     COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
                  FROM beacons b
@@ -916,12 +1562,22 @@ impl Database {
         item.ok_or(StorageError::NotFound)
     }
 
-    pub fn mark_exported(&self, beacon_id: i64) -> Result<(), StorageError> {
+    pub fn mark_exported(
+        &self,
+        beacon_id: i64,
+        exported_path: Option<&str>,
+    ) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let now = Utc::now().timestamp_millis();
         let affected = conn.execute(
-            "UPDATE beacons SET status = 'exported', reviewed_at = ?1 WHERE id = ?2",
-            params![now, beacon_id],
+            "UPDATE beacons
+             SET status = 'exported',
+                 reviewed_at = ?1,
+                 touched_at = ?1,
+                 exported_at = ?1,
+                 exported_path = COALESCE(?2, exported_path)
+             WHERE id = ?3",
+            params![now, exported_path, beacon_id],
         )?;
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -977,8 +1633,11 @@ impl Database {
     pub fn get_telemetry_summary(&self) -> Result<TelemetrySummary, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
 
-        let total_captured: i64 =
-            conn.query_row("SELECT COUNT(*) FROM beacons", [], |r| r.get(0))?;
+        let total_captured: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM beacons WHERE status != 'trashed'",
+            [],
+            |r| r.get(0),
+        )?;
         let queued_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM beacons WHERE status IN ('queued', 'processing')",
             [],
@@ -1000,7 +1659,7 @@ impl Database {
             |r| r.get(0),
         )?;
         let exported_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM beacons WHERE status = 'exported'",
+            "SELECT COUNT(*) FROM beacons WHERE exported_at IS NOT NULL AND status != 'trashed'",
             [],
             |r| r.get(0),
         )?;
@@ -1015,7 +1674,7 @@ impl Database {
             |r| r.get(0),
         )?;
         let l1_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM beacons WHERE context_source = 'L1_selection'",
+            "SELECT COUNT(*) FROM beacons WHERE context_source = 'L1_selection' AND status != 'trashed'",
             [],
             |r| r.get(0),
         )?;
@@ -1118,16 +1777,16 @@ impl Database {
     }
 }
 
-fn query_cards_by_status(
+fn query_draft_cards(
     conn: &Connection,
-    status: &str,
     order_by: &str,
 ) -> Result<Vec<ReviewCardItem>, StorageError> {
     let sql = format!(
         "SELECT
-            b.id, b.uuid, b.raw_input, b.user_note, b.context_source, b.context_text,
+            b.id, b.uuid, b.status, b.raw_input, b.user_note, b.context_source, b.context_text,
             b.image_path, b.source_app, b.source_title, b.source_anchor, b.created_at,
-            b.analyzed_at, b.reviewed_at, a.restored_question, a.hook_sentence,
+            COALESCE(b.touched_at, b.created_at), b.analyzed_at, b.reviewed_at,
+            b.exported_at, b.exported_path, a.restored_question, a.hook_sentence,
             a.core_insights_json, a.modules_json,
             COALESCE(b.custom_tags_json, a.topic_tags_json), a.model_used
          FROM beacons b
@@ -1137,11 +1796,11 @@ fn query_cards_by_status(
             ORDER BY a2.version DESC
             LIMIT 1
          )
-         WHERE b.status = ?1
+         WHERE b.status IN ('queued', 'processing', 'ready', 'failed')
          ORDER BY {order_by}"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![status], map_review_card_row)?;
+    let rows = stmt.query_map([], map_review_card_row)?;
     let mut result = Vec::new();
     for item in rows {
         result.push(item?);
@@ -1150,26 +1809,30 @@ fn query_cards_by_status(
 }
 
 fn map_review_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewCardItem> {
-    let core_json: Option<String> = row.get(15)?;
-    let modules_json: Option<String> = row.get(16)?;
-    let tags_json: Option<String> = row.get(17)?;
+    let core_json: Option<String> = row.get(19)?;
+    let modules_json: Option<String> = row.get(20)?;
+    let tags_json: Option<String> = row.get(21)?;
 
     Ok(ReviewCardItem {
         id: row.get(0)?,
         uuid: row.get(1)?,
-        raw_input: row.get(2)?,
-        user_note: row.get(3)?,
-        context_source: row.get(4)?,
-        context_text: row.get(5)?,
-        image_path: row.get(6)?,
-        source_app: row.get(7)?,
-        source_title: row.get(8)?,
-        source_anchor: row.get(9)?,
-        created_at: row.get(10)?,
-        analyzed_at: row.get(11)?,
-        reviewed_at: row.get(12)?,
-        restored_question: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
-        hook_sentence: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+        status: row.get(2)?,
+        raw_input: row.get(3)?,
+        user_note: row.get(4)?,
+        context_source: row.get(5)?,
+        context_text: row.get(6)?,
+        image_path: row.get(7)?,
+        source_app: row.get(8)?,
+        source_title: row.get(9)?,
+        source_anchor: row.get(10)?,
+        created_at: row.get(11)?,
+        touched_at: row.get(12)?,
+        analyzed_at: row.get(13)?,
+        reviewed_at: row.get(14)?,
+        exported_at: row.get(15)?,
+        exported_path: row.get(16)?,
+        restored_question: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+        hook_sentence: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
         core_insights: core_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -1182,14 +1845,26 @@ fn map_review_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewCardIt
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default(),
-        model_used: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
+        model_used: row.get::<_, Option<String>>(22)?.unwrap_or_default(),
+    })
+}
+
+fn map_drawer_group_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DrawerGroupItem> {
+    let raw_palette: String = row.get(2)?;
+    Ok(DrawerGroupItem {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        palette: normalize_drawer_group_palette(Some(&raw_palette)).to_string(),
+        sort_order: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
     })
 }
 
 fn map_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BeaconRecordItem> {
-    let core_json: Option<String> = row.get(17)?;
-    let modules_json: Option<String> = row.get(18)?;
-    let tags_json: Option<String> = row.get(19)?;
+    let core_json: Option<String> = row.get(22)?;
+    let modules_json: Option<String> = row.get(23)?;
+    let tags_json: Option<String> = row.get(24)?;
 
     let core_insights = core_json
         .as_deref()
@@ -1209,23 +1884,28 @@ fn map_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BeaconRecordItem>
         uuid: row.get(1)?,
         status: row.get(2)?,
         discard_reason: row.get(3)?,
-        raw_input: row.get(4)?,
-        user_note: row.get(5)?,
-        context_source: row.get(6)?,
-        context_text: row.get(7)?,
-        image_path: row.get(8)?,
-        source_app: row.get(9)?,
-        source_title: row.get(10)?,
-        source_anchor: row.get(11)?,
-        created_at: row.get(12)?,
-        analyzed_at: row.get(13)?,
-        reviewed_at: row.get(14)?,
-        restored_question: row.get(15)?,
-        hook_sentence: row.get(16)?,
+        drawer_group_id: row.get(4)?,
+        raw_input: row.get(5)?,
+        user_note: row.get(6)?,
+        context_source: row.get(7)?,
+        context_text: row.get(8)?,
+        image_path: row.get(9)?,
+        source_app: row.get(10)?,
+        source_title: row.get(11)?,
+        source_anchor: row.get(12)?,
+        created_at: row.get(13)?,
+        touched_at: row.get(14)?,
+        analyzed_at: row.get(15)?,
+        reviewed_at: row.get(16)?,
+        exported_at: row.get(17)?,
+        exported_path: row.get(18)?,
+        trashed_at: row.get(19)?,
+        restored_question: row.get(20)?,
+        hook_sentence: row.get(21)?,
         core_insights,
         modules,
         topic_tags,
-        model_used: row.get(20)?,
+        model_used: row.get(25)?,
     })
 }
 
@@ -1279,8 +1959,15 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].restored_question, analysis.restored_question);
 
-        db.mark_exported(id).expect("export");
+        db.mark_exported(id, Some("C:\\tmp\\qb\\note.md"))
+            .expect("export");
         assert_eq!(db.count_ready_beacons().expect("count after"), 0);
+        let exported_rec = db.get_record_by_id(id).expect("exported record");
+        assert!(exported_rec.exported_at.is_some());
+        assert_eq!(
+            exported_rec.exported_path.as_deref(),
+            Some("C:\\tmp\\qb\\note.md")
+        );
 
         let summary = db.get_telemetry_summary().expect("summary");
         assert_eq!(summary.total_captured, 1);
@@ -1692,5 +2379,499 @@ mod tests {
             db.get_record_by_id(local_id).expect("restored").topic_tags,
             vec!["职场", "会议"]
         );
+    }
+
+    #[test]
+    fn draft_freshen_blank_draft_and_trash_lifecycle_work() {
+        let db = Database::open_in_memory("C:\\tmp\\qb".to_string()).expect("open db");
+        let uuid = Uuid::new_v4().to_string();
+        let draft_id = db
+            .create_blank_draft(&uuid, "原地新草稿", Some("初始批注"))
+            .expect("create blank draft");
+        let created = db.get_record_by_id(draft_id).expect("get draft");
+        assert_eq!(created.status, "ready");
+        assert_eq!(created.user_note.as_deref(), Some("初始批注"));
+
+        // 编辑正文会刷新保鲜期，避免 14 天到期被自动滑进抽屉
+        {
+            let conn = db.conn.lock().expect("lock");
+            conn.execute(
+                "UPDATE beacons SET expires_at = 1, touched_at = 1 WHERE id = ?1",
+                params![draft_id],
+            )
+            .expect("backdate");
+        }
+        db.update_beacon_text(draft_id, "续命后的草稿")
+            .expect("edit text");
+        assert_eq!(db.expire_stale_beacons().expect("expire check"), 0);
+        let freshened = db.get_record_by_id(draft_id).expect("freshened");
+        assert!(freshened.touched_at > 1);
+        assert_eq!(freshened.status, "ready");
+
+        // 导出后收进抽屉并保留独立导出印记，拿回草稿后印记不丢失
+        db.mark_exported(draft_id, Some("C:\\tmp\\qb\\draft.md"))
+            .expect("export");
+        assert_eq!(db.count_ready_beacons().expect("after export"), 0);
+        db.restore_beacon_to_ready(draft_id)
+            .expect("bring back to draft");
+        let back = db.get_record_by_id(draft_id).expect("back");
+        assert_eq!(back.status, "ready");
+        assert!(back.exported_at.is_some());
+        assert_eq!(back.exported_path.as_deref(), Some("C:\\tmp\\qb\\draft.md"));
+
+        // 扔进废纸篓 -> 从抽屉全库隐藏 -> 撤销回到原位 -> 再扔进废纸篓 -> 捡回草稿
+        db.trash_beacon(draft_id).expect("trash");
+        assert!(db.list_all_records().expect("all excl trash").is_empty());
+        assert_eq!(db.list_trashed_records().expect("trash list").len(), 1);
+        assert!(!db.undo_trash_beacon(draft_id).expect("undo trash"));
+        assert_eq!(
+            db.get_record_by_id(draft_id).expect("undone").status,
+            "ready"
+        );
+
+        db.mark_archived(draft_id, DiscardReason::LowValue)
+            .expect("archive");
+        db.trash_beacon(draft_id).expect("trash archived");
+        db.restore_from_trash(draft_id).expect("restore from trash");
+        assert_eq!(
+            db.get_record_by_id(draft_id).expect("picked").status,
+            "ready"
+        );
+
+        // 30 天过期废纸篓自动清理
+        db.trash_beacon(draft_id).expect("trash for purge");
+        {
+            let conn = db.conn.lock().expect("lock");
+            conn.execute(
+                "UPDATE beacons SET trashed_at = 1 WHERE id = ?1",
+                params![draft_id],
+            )
+            .expect("backdate trash");
+        }
+        let (purged, _) = db.purge_expired_trash().expect("purge");
+        assert_eq!(purged, 1);
+        assert!(db.list_trashed_records().expect("empty trash").is_empty());
+    }
+
+    #[test]
+    fn draft_cards_include_pending_and_failed_but_exclude_drawer_and_trash() {
+        let db = Database::open_in_memory("C:\\tmp\\qb".to_string()).expect("open db");
+        let ctx = CaptureSessionContext::default();
+
+        let queued_id = db
+            .insert_beacon("排队中草稿", &ctx, "queued")
+            .expect("queued");
+        let processing_id = db
+            .insert_beacon("整理中草稿", &ctx, "queued")
+            .expect("processing");
+        let _ = db.claim_next_queued().expect("claim1");
+        let _ = db.claim_next_queued().expect("claim2");
+        {
+            let conn = db.conn.lock().expect("lock");
+            conn.execute(
+                "UPDATE beacons SET status = 'queued' WHERE id = ?1",
+                params![queued_id],
+            )
+            .expect("restore queued");
+        }
+        let failed_id = db
+            .insert_beacon("失败草稿", &ctx, "queued")
+            .expect("failed");
+        {
+            let conn = db.conn.lock().expect("lock");
+            conn.execute(
+                "UPDATE beacons SET status = 'failed' WHERE id = ?1",
+                params![failed_id],
+            )
+            .expect("mark failed");
+        }
+        let ready_id = db.insert_beacon("常规草稿", &ctx, "ready").expect("ready");
+        let archived_id = db
+            .insert_beacon("抽屉旧稿", &ctx, "ready")
+            .expect("archived");
+        db.mark_archived(archived_id, DiscardReason::LowValue)
+            .expect("archive");
+        let exported_id = db
+            .insert_beacon("已导出旧稿", &ctx, "ready")
+            .expect("exported");
+        db.mark_exported(exported_id, None).expect("export");
+        let escalated_id = db
+            .insert_beacon("直抛 AI 底稿", &ctx, "escalated")
+            .expect("escalated");
+        let trashed_id = db
+            .insert_beacon("废纸篓记录", &ctx, "ready")
+            .expect("trashed");
+        db.trash_beacon(trashed_id).expect("trash");
+
+        let cards = db.list_ready_cards().expect("list draft cards");
+        let status_by_id: std::collections::HashMap<i64, String> =
+            cards.into_iter().map(|c| (c.id, c.status)).collect();
+
+        assert_eq!(status_by_id.len(), 4);
+        assert_eq!(
+            status_by_id.get(&queued_id).map(String::as_str),
+            Some("queued")
+        );
+        assert_eq!(
+            status_by_id.get(&processing_id).map(String::as_str),
+            Some("processing")
+        );
+        assert_eq!(
+            status_by_id.get(&failed_id).map(String::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            status_by_id.get(&ready_id).map(String::as_str),
+            Some("ready")
+        );
+        assert!(!status_by_id.contains_key(&archived_id));
+        assert!(!status_by_id.contains_key(&exported_id));
+        assert!(!status_by_id.contains_key(&escalated_id));
+        assert!(!status_by_id.contains_key(&trashed_id));
+    }
+
+    #[test]
+    fn migration_v4_to_v5_and_drawer_groups_lifecycle_work() {
+        // 1. 模拟已运行至 v4 的旧数据库并执行升级迁移至 v5
+        let conn = Connection::open_in_memory().expect("open raw conn");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE beacons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid TEXT NOT NULL UNIQUE,
+                raw_input TEXT NOT NULL,
+                input_mode TEXT NOT NULL,
+                context_source TEXT NOT NULL,
+                context_text TEXT,
+                image_path TEXT,
+                source_app TEXT NOT NULL,
+                source_title TEXT NOT NULL,
+                source_anchor TEXT,
+                status TEXT NOT NULL,
+                discard_reason TEXT,
+                cluster_id INTEGER,
+                user_note TEXT,
+                pending_hint TEXT,
+                custom_tags_json TEXT,
+                created_at INTEGER NOT NULL,
+                touched_at INTEGER,
+                analyzed_at INTEGER,
+                reviewed_at INTEGER,
+                expires_at INTEGER NOT NULL,
+                exported_at INTEGER,
+                exported_path TEXT,
+                trashed_at INTEGER,
+                pre_trash_status TEXT
+             );
+             CREATE TABLE beacon_analyses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                beacon_id INTEGER NOT NULL REFERENCES beacons(id) ON DELETE CASCADE,
+                version INTEGER NOT NULL DEFAULT 1,
+                user_hint TEXT,
+                restored_question TEXT NOT NULL,
+                hook_sentence TEXT NOT NULL,
+                core_insights_json TEXT NOT NULL,
+                modules_json TEXT NOT NULL,
+                topic_tags_json TEXT NOT NULL,
+                model_used TEXT NOT NULL,
+                total_tokens INTEGER DEFAULT 0,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE telemetry_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_name TEXT NOT NULL,
+                duration_ms INTEGER,
+                payload_json TEXT,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1), (2, 1), (3, 1), (4, 1);
+             INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app, source_title, status, created_at, expires_at)
+             VALUES ('legacy-v4', '旧版抽屉记录', 'text', 'none', '', '', 'archived', 1000, 2000);",
+        )
+        .expect("seed v4 schema");
+
+        let db = Database::init_with_conn(conn, String::new()).expect("migrate v4 -> v5");
+        let legacy_records = db.list_all_records().expect("list legacy");
+        assert_eq!(legacy_records.len(), 1);
+        let legacy_id = legacy_records[0].id;
+        assert_eq!(legacy_records[0].drawer_group_id, None);
+        {
+            let guard = db.conn.lock().expect("lock");
+            let version: i64 = guard
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .expect("schema version");
+            assert_eq!(version, 5);
+            let locked: i64 = guard
+                .query_row(
+                    "SELECT group_locked FROM beacons WHERE id = ?1",
+                    params![legacy_id],
+                    |r| r.get(0),
+                )
+                .expect("group_locked default");
+            assert_eq!(locked, 0);
+        }
+
+        // 2. 创建分组（空建、非法色系回落 amber、带记录建组并设置 group_locked = 1）
+        let ctx = CaptureSessionContext::default();
+        let b1 = db.insert_beacon("提示词一", &ctx, "archived").expect("b1");
+        let b2 = db.insert_beacon("提示词二", &ctx, "archived").expect("b2");
+
+        let g_empty = db
+            .create_drawer_group("  AI 提示词  ", Some("invalid_color"), &[])
+            .expect("empty group");
+        assert_eq!(g_empty.name, "AI 提示词");
+        assert_eq!(g_empty.palette, "amber");
+
+        let g_with_cards = db
+            .create_drawer_group("问题排查", None, &[b1, b2, b1])
+            .expect("group with cards");
+        assert_eq!(g_with_cards.palette, "slate");
+        assert_eq!(
+            db.get_record_by_id(b1).expect("b1").drawer_group_id,
+            Some(g_with_cards.id)
+        );
+        assert_eq!(
+            db.get_record_by_id(b2).expect("b2").drawer_group_id,
+            Some(g_with_cards.id)
+        );
+
+        // 3. 重命名校验（空名/超 32 字符报错，合法成功）
+        assert!(matches!(
+            db.rename_drawer_group(g_empty.id, "   "),
+            Err(StorageError::Validation(_))
+        ));
+        let over_limit = "字".repeat(33);
+        assert!(matches!(
+            db.rename_drawer_group(g_empty.id, &over_limit),
+            Err(StorageError::Validation(_))
+        ));
+        let renamed = db
+            .rename_drawer_group(g_empty.id, "  精选提示词 ")
+            .expect("rename");
+        assert_eq!(renamed.name, "精选提示词");
+
+        // 4. 移动记录进组 & 拖回未归类（两者均置 group_locked = 1）
+        db.move_beacon_to_group(legacy_id, Some(g_empty.id))
+            .expect("move into group");
+        assert_eq!(
+            db.get_record_by_id(legacy_id)
+                .expect("legacy")
+                .drawer_group_id,
+            Some(g_empty.id)
+        );
+        db.move_beacon_to_group(b2, None)
+            .expect("move back to ungrouped");
+        assert_eq!(
+            db.get_record_by_id(b2)
+                .expect("b2 ungrouped")
+                .drawer_group_id,
+            None
+        );
+        {
+            let guard = db.conn.lock().expect("lock");
+            let locked_b2: i64 = guard
+                .query_row(
+                    "SELECT group_locked FROM beacons WHERE id = ?1",
+                    params![b2],
+                    |r| r.get(0),
+                )
+                .expect("b2 locked");
+            assert_eq!(locked_b2, 1);
+        }
+
+        // 5. 删除分组只退回本组记录，其他组及其记录保留原归属。
+        db.delete_drawer_group(g_empty.id).expect("delete group");
+        assert_eq!(
+            db.get_record_by_id(b1)
+                .expect("b1 retained")
+                .drawer_group_id,
+            Some(g_with_cards.id)
+        );
+        assert_eq!(
+            db.get_record_by_id(legacy_id)
+                .expect("legacy survives group deletion")
+                .drawer_group_id,
+            None
+        );
+
+        db.delete_drawer_group(g_with_cards.id)
+            .expect("delete remaining group");
+        assert!(db.list_drawer_groups().expect("no groups left").is_empty());
+        assert_eq!(
+            db.get_record_by_id(b1)
+                .expect("b1 survives")
+                .drawer_group_id,
+            None
+        );
+        {
+            let guard = db.conn.lock().expect("lock");
+            let locked_b1: i64 = guard
+                .query_row(
+                    "SELECT group_locked FROM beacons WHERE id = ?1",
+                    params![b1],
+                    |r| r.get(0),
+                )
+                .expect("b1 unlocked after group delete");
+            assert_eq!(locked_b1, 0);
+        }
+    }
+
+    #[test]
+    fn draft_settlement_and_cross_zone_moves_preserve_front_back_boundary() {
+        let db = Database::open_in_memory(String::new()).expect("db");
+        let ctx = CaptureSessionContext::default();
+        let stale_draft = db
+            .insert_beacon("14 天未动草稿", &ctx, "ready")
+            .expect("stale draft");
+        let fresh_draft = db
+            .insert_beacon("新鲜草稿", &ctx, "ready")
+            .expect("fresh draft");
+        let grouped = db
+            .insert_beacon("分组内记录", &ctx, "ready")
+            .expect("grouped");
+        let group = db
+            .create_drawer_group("产品灵感", Some("sage"), &[grouped])
+            .expect("create group");
+        assert_eq!(
+            db.get_record_by_id(grouped).expect("grouped rec").status,
+            "archived"
+        );
+
+        // 将 stale_draft 调为已过期，验证仅前场草稿沉降为 expired（抽屉「未分组」）
+        {
+            let guard = db.conn.lock().expect("lock");
+            let past = Utc::now().timestamp_millis() - 1_000;
+            guard
+                .execute(
+                    "UPDATE beacons SET expires_at = ?1 WHERE id = ?2",
+                    params![past, stale_draft],
+                )
+                .expect("backdate expires_at");
+        }
+        let expired_count = db.expire_stale_beacons().expect("expire stale");
+        assert_eq!(expired_count, 1);
+        let settled = db.get_record_by_id(stale_draft).expect("settled");
+        assert_eq!(settled.status, "expired");
+        assert_eq!(settled.drawer_group_id, None);
+        assert_eq!(
+            db.get_record_by_id(fresh_draft).expect("fresh").status,
+            "ready"
+        );
+
+        // 手动拖入抽屉「未分组」：转为 archived 且熄灯
+        db.move_beacon_to_group(fresh_draft, None)
+            .expect("move draft to unfiled");
+        let unfiled = db.get_record_by_id(fresh_draft).expect("unfiled");
+        assert_eq!(unfiled.status, "archived");
+        assert_eq!(unfiled.drawer_group_id, None);
+        assert!(unfiled.reviewed_at.is_some());
+        assert_eq!(db.count_unseen_ready_beacons().expect("unseen"), 0);
+
+        // 从「未分组」拖回前场「草稿」：恢复 ready、续期 14 天、且不重新亮灯
+        db.move_beacon_to_draft(stale_draft)
+            .expect("move back to draft");
+        let revived = db.get_record_by_id(stale_draft).expect("revived");
+        assert_eq!(revived.status, "ready");
+        assert_eq!(revived.drawer_group_id, None);
+        assert!(revived.reviewed_at.is_some());
+        assert_eq!(db.count_unseen_ready_beacons().expect("still unseen 0"), 0);
+        assert_eq!(
+            db.expire_stale_beacons().expect("renewed ttl not expired"),
+            0
+        );
+
+        // 删除分组后，组内记录退回抽屉「未分组」（archived），不反灌草稿
+        db.delete_drawer_group(group.id).expect("delete group");
+        let back_to_unfiled = db.get_record_by_id(grouped).expect("back to unfiled");
+        assert_eq!(back_to_unfiled.drawer_group_id, None);
+        assert_eq!(back_to_unfiled.status, "archived");
+    }
+
+    #[test]
+    fn reorder_drawer_groups_persists_custom_order_and_keeps_new_group_on_top() {
+        let db = Database::open_in_memory(String::new()).expect("db");
+        let b1 = db
+            .insert_beacon(
+                "测试拖拽分组排序",
+                &CaptureSessionContext::default(),
+                "ready",
+            )
+            .expect("insert beacon");
+
+        let g_a = db
+            .create_drawer_group("分组 A", Some("amber"), &[])
+            .expect("create A");
+        let g_b = db
+            .create_drawer_group("分组 B", Some("slate"), &[])
+            .expect("create B");
+        let g_c = db
+            .create_drawer_group("分组 C", Some("sage"), &[])
+            .expect("create C");
+
+        // 新建分组默认插在最上方，且「未分组」默认未自定义顺序（排在抽屉最顶）
+        assert_eq!(
+            db.get_drawer_unfiled_sort_order().expect("default unfiled"),
+            None
+        );
+        let initial_ids: Vec<i64> = db
+            .list_drawer_groups()
+            .expect("initial order")
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(initial_ids, vec![g_c.id, g_b.id, g_a.id]);
+
+        // 手动混排自定义分组与「未分组」（None），同时检验去重与忽略非法 id
+        db.reorder_drawer_groups(&[
+            Some(g_a.id),
+            Some(999_999),
+            None,
+            Some(g_c.id),
+            Some(g_a.id),
+            None,
+        ])
+        .expect("reorder");
+        assert_eq!(
+            db.get_drawer_unfiled_sort_order().expect("unfiled order"),
+            Some(1)
+        );
+        let reordered = db.list_drawer_groups().expect("after reorder");
+        let reordered_ids: Vec<i64> = reordered.iter().map(|g| g.id).collect();
+        let reordered_orders: Vec<i64> = reordered.iter().map(|g| g.sort_order).collect();
+        assert_eq!(reordered_ids, vec![g_a.id, g_c.id, g_b.id]);
+        assert_eq!(reordered_orders, vec![0, 2, 3]);
+
+        // 往靠后分组移入卡片或改名，不应破坏用户排好的顺序
+        db.move_beacon_to_group(b1, Some(g_b.id))
+            .expect("move into B");
+        db.rename_drawer_group(g_b.id, "分组 B2").expect("rename B");
+        let stable_ids: Vec<i64> = db
+            .list_drawer_groups()
+            .expect("stable order")
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(stable_ids, vec![g_a.id, g_c.id, g_b.id]);
+        assert_eq!(
+            db.get_drawer_unfiled_sort_order()
+                .expect("stable unfiled order"),
+            Some(1)
+        );
+
+        // 再新建分组 D 仍自然插在最上方（小于所有已有项 sort_order），原有相对顺序保持不变
+        let g_d = db
+            .create_drawer_group("分组 D", Some("ivory"), &[])
+            .expect("create D");
+        assert!(g_d.sort_order < 0);
+        let with_new_ids: Vec<i64> = db
+            .list_drawer_groups()
+            .expect("with new group")
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(with_new_ids, vec![g_d.id, g_a.id, g_c.id, g_b.id]);
     }
 }

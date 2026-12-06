@@ -138,7 +138,7 @@ export function EdgeWindow() {
 
   const handleOpenReview = () => {
     setPanelHovered(false);
-    void ipc.openReviewWindow("review");
+    void ipc.openReviewWindow("records");
   };
 
   const handleTabPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
@@ -212,7 +212,7 @@ export function EdgeWindow() {
       {/* 悬停时紧贴耳片左侧 5px 轻浮出的 24×24px 轻圆微钮（无文字提示气泡，1 步直达主面板） */}
       <button
         type="button"
-        aria-label={isLit ? `打开主面板（有 ${edgeState.readyCount} 条待批阅）` : "打开主面板"}
+        aria-label={isLit ? `打开主面板（有 ${edgeState.readyCount} 条新草稿）` : "打开主面板"}
         data-edge-panel-btn="true"
         onMouseDown={(e) => e.preventDefault()}
         onMouseEnter={() => setPanelHovered(true)}

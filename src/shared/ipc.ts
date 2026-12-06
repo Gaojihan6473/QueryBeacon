@@ -10,6 +10,8 @@ import type {
   CaptureOpenedPayload,
   CaptureSessionContext,
   DiscardReason,
+  DrawerGroupItem,
+  DrawerGroupPalette,
   EdgeStatePayload,
   EscapeResult,
   ExportResult,
@@ -114,6 +116,65 @@ export const ipc = {
 
   listAllRecords: (): Promise<BeaconRecordItem[]> =>
     invoke<BeaconRecordItem[]>("list_all_records"),
+
+  listTrashedRecords: (): Promise<BeaconRecordItem[]> =>
+    invoke<BeaconRecordItem[]>("list_trashed_records"),
+
+  listDrawerGroups: (): Promise<DrawerGroupItem[]> =>
+    invoke<DrawerGroupItem[]>("list_drawer_groups"),
+
+  getDrawerUnfiledSortOrder: (): Promise<number | null> =>
+    invoke<number | null>("get_drawer_unfiled_sort_order"),
+
+  createDrawerGroup: (
+    name: string,
+    palette: DrawerGroupPalette | null,
+    beaconIds: number[],
+  ): Promise<DrawerGroupItem> =>
+    invoke<DrawerGroupItem>("create_drawer_group", {
+      name,
+      palette,
+      beaconIds,
+    }),
+
+  renameDrawerGroup: (groupId: number, name: string): Promise<DrawerGroupItem> =>
+    invoke<DrawerGroupItem>("rename_drawer_group", { groupId, name }),
+
+  deleteDrawerGroup: (groupId: number): Promise<void> =>
+    invoke<void>("delete_drawer_group", { groupId }),
+
+  moveBeaconToGroup: (beaconId: number, groupId: number | null): Promise<void> =>
+    invoke<void>("move_beacon_to_group", { beaconId, groupId }),
+
+  moveBeaconToDraft: (beaconId: number): Promise<void> =>
+    invoke<void>("move_beacon_to_draft", { beaconId }),
+
+
+  reorderDrawerGroups: (groupIds: (number | null)[]): Promise<void> =>
+    invoke<void>("reorder_drawer_groups", { groupIds }),
+
+  markBeaconViewed: (beaconId: number): Promise<boolean> =>
+    invoke<boolean>("mark_beacon_viewed", { beaconId }),
+
+  createBlankDraft: (rawInput: string, userNote?: string | null): Promise<ReviewCardItem> =>
+    invoke<ReviewCardItem>("create_blank_draft", {
+      rawInput,
+      userNote: userNote ?? null,
+    }),
+
+  trashBeacon: (beaconId: number): Promise<void> =>
+    invoke<void>("trash_beacon", { beaconId }),
+
+  undoTrashBeacon: (beaconId: number): Promise<void> =>
+    invoke<void>("undo_trash_beacon", { beaconId }),
+
+  restoreFromTrash: (beaconId: number): Promise<void> =>
+    invoke<void>("restore_from_trash", { beaconId }),
+
+  permanentlyDeleteBeacon: (beaconId: number): Promise<void> =>
+    invoke<void>("permanently_delete_beacon", { beaconId }),
+
+  emptyTrash: (): Promise<number> => invoke<number>("empty_trash"),
 
   saveBeaconText: (beaconId: number, rawInput: string): Promise<string> =>
     invoke<string>("save_beacon_text", { beaconId, rawInput }),

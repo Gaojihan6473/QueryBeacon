@@ -199,6 +199,29 @@ async function run() {
   let compositorFixture;
   const sessions = [];
   const allErrors = [];
+  const dbPath = path.join(tmpDir, "querybeacon.db");
+  const staleDraftText = "14 天前未动待沉降草稿";
+
+  const launchApp = (browserArgs = `--remote-debugging-port=${CDP_PORT}`) => spawn(EXE_PATH, [], {
+    cwd: ROOT,
+    stdio: "ignore",
+    env: {
+      ...process.env,
+      QUERYBEACON_TEST_DATA_DIR: tmpDir,
+      WEBVIEW2_USER_DATA_FOLDER: webviewDir,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: browserArgs,
+    },
+  });
+
+  const stopApp = () => {
+    if (!child?.pid) return;
+    try {
+      execFileSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" });
+    } catch {
+      // The process may already have exited.
+    }
+    child = undefined;
+  };
 
   const attach = async (target, label) => {
     const s = new CdpSession(target.webSocketDebuggerUrl, label);
@@ -231,6 +254,32 @@ async function run() {
   };
 
   try {
+    if (!process.argv.includes("--dock-only")) {
+      // Initialize the database before inserting the draft the startup sweep should settle.
+      child = launchApp("");
+      await waitFor(() => {
+        if (!fs.existsSync(dbPath)) return false;
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          db.prepare("SELECT pre_trash_status FROM beacons LIMIT 0").all();
+          return true;
+        } finally {
+          db.close();
+        }
+      }, { timeoutMs: 15_000, label: "isolated database schema for startup settlement fixture" });
+      stopApp();
+      const db = new DatabaseSync(dbPath);
+      try {
+        const now = Date.now();
+        db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app,
+          source_title, status, created_at, reviewed_at, expires_at)
+          VALUES ('smoke-stale-draft', ?, 'normal', 'None', '', '', 'ready', ?, ?, ?)`)
+          .run(staleDraftText, now - 15 * 86_400_000, now - 14 * 86_400_000, now - 60_000);
+      } finally {
+        db.close();
+      }
+    }
+
     const compositorResult = path.join(tmpDir, "dock-compositor.json");
     let compositorError = "";
     if (DOCK_COMPOSITOR_STATE) {
@@ -247,16 +296,7 @@ async function run() {
     }
 
     console.log(`[smoke] Launching isolated Release binary (CDP port ${CDP_PORT})...`);
-    child = spawn(EXE_PATH, [], {
-      cwd: ROOT,
-      stdio: "ignore",
-      env: {
-        ...process.env,
-        QUERYBEACON_TEST_DATA_DIR: tmpDir,
-        WEBVIEW2_USER_DATA_FOLDER: webviewDir,
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
-      },
-    });
+    child = launchApp();
 
     // 1. 等待基础常驻窗口就绪
     const { edgeTarget, captureTarget } = await waitFor(
@@ -284,12 +324,22 @@ async function run() {
       await emitEdge("beacon:edge-state", { visualState: "revealed", readyCount: 2, estimatedMinutes: 1, capturePaused: false });
       await emitEdge("beacon:edge-hover", willHover);
     }
-    if (!(await edge.evalJson(`matchMedia('(prefers-reduced-motion: reduce)').matches`))) {
+    const startupMotion = await waitFor(
+      () => edge.evalJson(`document.querySelector('.qb-dock-tab') && {
+        reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
+      }`),
+      { timeoutMs: 4_000, intervalMs: 25, label: "edge document is ready for the startup animation check" },
+    );
+    if (!startupMotion.reduced) {
       const splashTarget = await waitFor(
         async () => findWindowTarget(await listTargets(), "splash"),
         { timeoutMs: 4_000, intervalMs: 25, label: "splash animation target" },
       );
       const splash = await attach(splashTarget, "splash");
+      await waitFor(
+        () => splash.evalJson(`Boolean(document.querySelector('.qb-splash-carrier'))`),
+        { timeoutMs: 3_000, intervalMs: 25, label: "splash document is ready for animation sampling" },
+      );
       const landing = await splash.evalJson(`(async () => {
         const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
         let flight;
@@ -470,6 +520,15 @@ async function run() {
 
     const deletedRecordText = "撤销删除冒烟测试记录";
     const deletedRecordNote = "恢复时应保留这条批注";
+    const drawerSecondRecord = {
+      text: "抽屉留存的第二条正文",
+      note: "抽屉第二条批注",
+      tags: ["心流", "认知架构", "协作设计", "抽屉标签丁"],
+      modules: [{ kind: "analogy", label: "直观类比", content: "测试类比内容" }],
+      sourceTitle: "上下文来源示例 - Google Gemini",
+      sourceAnchor: "https://example.com",
+      imagePath: "attachments/smoke-record-preview.jpg",
+    };
     const failedRecordText = "失败状态底栏冒烟测试记录";
     const readyRecords = [
       { text: "已阅提示冒烟测试记录", note: null, tags: [] },
@@ -489,13 +548,27 @@ async function run() {
       "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCgI5RAAP/Z",
       "base64",
     ));
-    const db = new DatabaseSync(path.join(tmpDir, "querybeacon.db"));
+    const db = new DatabaseSync(dbPath);
     try {
       const now = Date.now();
-      db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app,
+      const archivedId = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app,
         source_title, status, created_at, reviewed_at, expires_at, user_note)
         VALUES ('smoke-delete-undo', ?, 'normal', 'None', '', '', 'archived', ?, ?, ?, ?)`)
-        .run(deletedRecordText, now, now, now, deletedRecordNote);
+        .run(deletedRecordText, now, now, now, deletedRecordNote).lastInsertRowid;
+      const archivedSecondId = db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app,
+        source_title, source_anchor, status, created_at, analyzed_at, reviewed_at, expires_at, user_note, image_path)
+        VALUES ('smoke-drawer-second', ?, 'normal', 'None', '', ?, ?, 'archived', ?, ?, ?, ?, ?, ?)`)
+        .run(
+          drawerSecondRecord.text,
+          drawerSecondRecord.sourceTitle,
+          drawerSecondRecord.sourceAnchor,
+          now - 500,
+          now,
+          now,
+          now,
+          drawerSecondRecord.note,
+          drawerSecondRecord.imagePath,
+        ).lastInsertRowid;
       db.prepare(`INSERT INTO beacons (uuid, raw_input, input_mode, context_source, source_app,
         source_title, status, created_at, expires_at)
         VALUES ('smoke-failed-footer', ?, 'normal', 'None', '', '', 'failed', ?, ?)`)
@@ -506,6 +579,13 @@ async function run() {
       const insertAnalysis = db.prepare(`INSERT INTO beacon_analyses (beacon_id, restored_question, hook_sentence,
         core_insights_json, modules_json, topic_tags_json, model_used, created_at)
         VALUES (?, '测试问题', '测试线索', '[]', ?, ?, 'smoke', ?)`);
+      insertAnalysis.run(archivedId, "[]", JSON.stringify(["归档甲", "归档乙", "归档丙", "协作设计"]), now);
+      insertAnalysis.run(
+        archivedSecondId,
+        JSON.stringify(drawerSecondRecord.modules),
+        JSON.stringify(drawerSecondRecord.tags),
+        now,
+      );
       for (const [index, { text, note, tags, modules = [], sourceTitle = "", sourceAnchor = null, imagePath = null }] of readyRecords.entries()) {
         const id = insertReady.run(
           `smoke-ready-${index}`, text, sourceTitle, sourceAnchor,
@@ -808,18 +888,25 @@ async function run() {
       async () => {
         const ready = await review.evalJson(`(() => {
           const text = document.body.innerText.trim();
-          const hasTabs = text.includes("QueryBeacon") && text.includes("待批阅") && text.includes("全部记录");
+          const hasUnifiedHeader = text.includes("QueryBeacon") &&
+            !document.querySelector('[aria-label="主视图切换"]') &&
+            Boolean(document.querySelector('[data-drawer-workbench="true"]')) &&
+            Boolean(document.querySelector('[data-drawer-draft="true"][data-selected="true"]')) &&
+            Boolean(document.querySelector('[data-drawer-gold-divider="true"]')) &&
+            Boolean(document.querySelector('[data-drawer-unfiled="true"]')) &&
+            !document.querySelector('[data-drawer-draft="true"]')?.textContent.includes('草稿') &&
+            document.querySelector('[data-drawer-unfiled="true"]')?.textContent.includes('未分组');
           const hasSettingsIcon = Boolean(document.querySelector('button[aria-label="设置"]'));
           const hasWinControls = Boolean(
             document.querySelector('button[aria-label="最小化"]') &&
             document.querySelector('button[aria-label="最大化窗口"]') &&
             document.querySelector('button[aria-label="关闭窗口"]')
           );
-          return hasTabs && hasSettingsIcon && hasWinControls ? text : null;
+          return hasUnifiedHeader && hasSettingsIcon && hasWinControls ? text : null;
         })()`);
         return ready;
       },
-      { timeoutMs: 8_000, label: "beacon-review non-blank DOM render with two-tab header and window controls" },
+      { timeoutMs: 8_000, label: "beacon-review non-blank DOM render as unified draft-drawer workbench without top tabs" },
     );
     if (renderedText.includes("界面加载出现异常")) {
       throw new Error(`Review window hit ErrorBoundary: ${renderedText}`);
@@ -865,15 +952,37 @@ async function run() {
       { timeoutMs: 6_000, intervalMs: 35, label: `clickable undo fades out for ${message}` },
     );
 
-    // 遍历三大主 Tab 与五个设置子分组
-    await clickButtonByText("待批阅");
+    // 统一双翼工作台：验证上方草稿前场（A2 排版）、+ 写草稿入口、未读高亮与点开即消退、失败记录原地重试
     await waitFor(
-      () => review.evalJson(`document.body.innerText.includes("待批阅")`),
-      { timeoutMs: 3_000, label: "Review tab content" },
+      () =>
+        review.evalJson(`Boolean(document.querySelector('input[aria-label="搜索记录或标签"]')) &&
+          Boolean(document.querySelector('[data-compose-draft-btn="true"]')) &&
+          Boolean(document.querySelector('[data-drawer-rail="true"]')) &&
+          document.querySelectorAll('[data-drawer-card-id]').length >= 4 &&
+          document.querySelectorAll('[data-drawer-card-id][data-unread="true"]').length >= 3`),
+      { timeoutMs: 3_000, label: "Unified workbench renders draft cards with unread highlight and compose button" },
     );
+    const sidebarSearch = `document.querySelector('.qb-search-box input')`;
+    const setSidebarSearch = async (text) => {
+      await review.evalJson(`(() => { const input = ${sidebarSearch}; input.focus(); input.select(); })()`);
+      await review.send("Input.insertText", { text });
+    };
+    const clearDrawerSearch = async () => {
+      await review.evalJson(`document.querySelector('button[aria-label="清空搜索"]')?.click()`);
+      await waitFor(
+        () => review.evalJson(`${sidebarSearch}?.value === '' && !document.querySelector('[data-selected-tag]')`),
+        { timeoutMs: 3_000, label: "drawer search cleared" },
+      );
+    };
+    for (const prefix of ["#", "＃"]) {
+      await setSidebarSearch(prefix);
+      await waitFor(() => review.evalJson(`${sidebarSearch}?.value === ${JSON.stringify(prefix)} &&
+        !document.querySelector('[data-selected-tag]')`),
+      { timeoutMs: 3_000, label: `Unified workbench searches for ${prefix} as literal text` });
+    }
+    await clearDrawerSearch();
     await review.screenshot("smoke_review.png");
-    const reviewEditText = "在待批阅更新的正文";
-    const recordsEditText = "在全部记录更新的正文";
+    const recordsEditText = "在抽屉更新的正文";
     const bodyEditor = `document.querySelector('textarea[aria-label="记录正文"]')`;
     const tagEditor = `document.querySelector('[data-tag-editor="true"]')`;
     const tagInput = `document.querySelector('input[aria-label="搜索或新建标签"]')`;
@@ -889,65 +998,39 @@ async function run() {
       })()`);
       await review.send("Input.insertText", { text });
     };
-    const waitForBeaconText = (text, listed = true) => waitFor(
-      () => review.evalJson(`${bodyEditor}?.value === ${JSON.stringify(text)} &&
-        Array.from(document.querySelectorAll('aside button')).some((button) =>
-          button.textContent.includes(${JSON.stringify(text)})) === ${listed}`),
-      { timeoutMs: 3_000, label: `record detail and search results reflect "${text}"` },
-    );
-    const verifyRecordSwitch = async ({ text, note }) => {
-      await clickButtonByText(text);
+    const openDrawerCard = async (text) => {
+      const clicked = await review.evalJson(`(() => {
+        const card = Array.from(document.querySelectorAll('[data-drawer-card-id]'))
+          .find((el) => el.textContent.includes(${JSON.stringify(text)}));
+        if (!card) return false;
+        card.click();
+        return true;
+      })()`);
+      if (!clicked) throw new Error(`Drawer card not found: ${text}`);
+      await waitFor(
+        () => review.evalJson(`Boolean(document.querySelector('[data-drawer-detail-modal="true"]'))`),
+        { timeoutMs: 3_000, label: `drawer detail modal opens for "${text}"` },
+      );
+    };
+    const closeDrawerModal = async () => {
+      await review.evalJson(`document.querySelector('button[aria-label="关闭详情"]')?.click()`);
+      await waitFor(
+        () => review.evalJson(`!document.querySelector('[data-drawer-detail-modal="true"]')`),
+        { timeoutMs: 3_000, label: "drawer detail modal closes cleanly" },
+      );
+    };
+    const verifyDrawerDetailContent = async ({ text, note }) => {
       await waitFor(
         () => review.evalJson(`(() => {
-          const bodies = document.querySelectorAll('textarea[aria-label="记录正文"]');
-          const notes = document.querySelectorAll('textarea[aria-label="Markdown 批注"]');
+          const modal = document.querySelector('[data-drawer-detail-modal="true"]');
+          if (!modal) return false;
+          const bodies = modal.querySelectorAll('textarea[aria-label="记录正文"]');
+          const notes = modal.querySelectorAll('textarea[aria-label="Markdown 批注"]');
           return bodies.length === 1 && bodies[0].value === ${JSON.stringify(text)} &&
             notes.length === 1 && notes[0].value === ${JSON.stringify(note ?? "")};
         })()`),
-        { timeoutMs: 3_000, label: `one body and one note for the selected record "${text}"` },
+        { timeoutMs: 3_000, label: `drawer modal shows exact body and note for "${text}"` },
       );
-    };
-
-    const verifyImageClip = async (text, fromCache) => {
-      const readClip = `(() => {
-        const clip = document.querySelector('.qb-context-clip');
-        const thumb = clip?.querySelector('button.qb-context-thumb');
-        const note = document.querySelector('textarea[aria-label="Markdown 批注"]');
-        if (!clip || !thumb || !note) return null;
-        const { x, y, width, height } = clip.getBoundingClientRect();
-        return { bounds: [x, y, width, height, note.getBoundingClientRect().top],
-          ready: !thumb.disabled && Boolean(thumb.querySelector('img')?.naturalWidth),
-          enabled: !thumb.disabled };
-      })()`;
-      const first = await review.evalJson(`new Promise((resolve) => {
-        const button = [...document.querySelectorAll('aside button')]
-          .find((row) => row.textContent.includes(${JSON.stringify(text)}));
-        if (!button) return resolve(null);
-        const observer = new MutationObserver(() => {
-          if (${bodyEditor}?.value !== ${JSON.stringify(text)}) return;
-          observer.disconnect();
-          clearTimeout(deadline);
-          resolve(${readClip});
-        });
-        observer.observe(document.querySelector('main'), { childList: true, subtree: true });
-        const deadline = setTimeout(() => { observer.disconnect(); resolve(null); }, 1500);
-        button.click();
-      })`);
-      if (!first || (fromCache && !first.enabled)) {
-        throw new Error("The screenshot record should reserve its thumbnail on the first render and reuse it on return");
-      }
-      const ready = await waitFor(async () => {
-        const clip = await review.evalJson(readClip);
-        return clip?.ready ? clip : null;
-      }, { timeoutMs: 3_000, label: "stored screenshot thumbnail decoded" });
-      if (ready.bounds.some((value, index) => Math.abs(value - first.bounds[index]) > 1)) {
-        throw new Error(`The context card or notes moved when the thumbnail loaded: ${JSON.stringify({ first, ready })}`);
-      }
-      await review.evalJson(`document.querySelector('button.qb-context-thumb').click()`);
-      await waitFor(() => review.evalJson(`Boolean(document.querySelector('img[alt="现场截图原图"]')?.naturalWidth)`), {
-        timeoutMs: 3_000, label: "open the full screenshot from its thumbnail",
-      });
-      await review.evalJson(`document.querySelector('button[aria-label="关闭截图预览"]').click()`);
     };
     const verifyAiDisclosure = async () => {
       await waitFor(() => review.evalJson(`(() => {
@@ -1032,7 +1115,6 @@ async function run() {
         !document.body.innerText.includes('仅供参考')`), {
         timeoutMs: 3_000, label: "expanded AI disclosure shows the selected perspective without disclaimer",
       });
-      // 点击半窗外部正文区应自动平滑收起 AI 半窗
       await review.evalJson(`(() => {
         const scroller = document.querySelector('[data-detail-scroll="true"]');
         scroller?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
@@ -1049,223 +1131,327 @@ async function run() {
       await toggleAiAndObserve(true);
       await toggleAiAndObserve(false);
     };
-    const verifySourceOnlyContext = () => waitFor(
+    const verifySourceContext = (hasImage = false) => waitFor(
       () => review.evalJson(`(() => {
         const clip = document.querySelector('.qb-context-clip');
         const source = clip?.querySelector('button.qb-source-link');
         return Boolean(clip?.querySelector('.qb-context-spine') &&
-          clip.querySelector('svg.lucide-quote') &&
-          source?.textContent.includes('源自') && source.textContent.includes('上下文来源示例'));
+          clip.querySelector('svg.lucide-${hasImage ? "image" : "quote"}') &&
+          source?.textContent.startsWith('${hasImage ? "画面源自" : "源自"}') &&
+          source.textContent.includes('上下文来源示例'));
       })()`),
-      { timeoutMs: 3_000, label: "source-only detail uses the quote card and a source link" },
+      { timeoutMs: 3_000, label: `${hasImage ? "screenshot" : "source-only"} detail shows the expected card and source link` },
     );
-    for (const record of readyRecords) {
-      if (record.imagePath) await verifyImageClip(record.text, false);
-      await verifyRecordSwitch(record);
-      if (record.modules) await verifyAiDisclosure();
-      if (record.sourceTitle) {
-        await verifySourceOnlyContext();
-        await review.screenshot("smoke_review_source_only.png");
-      }
-    }
-    await verifyRecordSwitch(readyRecords[0]);
-    await waitFor(
-      () => review.evalJson(`!document.querySelector('.qb-context-clip') &&
-        !Array.from(document.querySelectorAll('span')).some((span) => /^\\d+\\s*\\/\\s*\\d+$/.test(span.textContent.trim()))`),
-      { timeoutMs: 3_000, label: "pure thoughts show neither a context card nor a review position badge" },
-    );
-    const queueToggle = (label) => review.evalJson(`document.querySelector('button[aria-label="${label}"]').click()`);
-    await queueToggle("收起待批队列");
-    await waitFor(
-      () => review.evalJson(`Boolean(document.querySelector('button[aria-label="展开待批队列"]'))`),
-      { timeoutMs: 3_000, label: "collapsed review queue can be reopened from the detail" },
-    );
-    await queueToggle("展开待批队列");
-    await waitFor(
-      () => review.evalJson(`Boolean(document.querySelector('button[aria-label="收起待批队列"]'))`),
-      { timeoutMs: 3_000, label: "review queue restored" },
-    );
-    const addTagTrigger = `document.querySelector('button[aria-label="添加标签"]')`;
-    await review.evalJson(`${addTagTrigger}.click()`);
-    await waitFor(
-      () => review.evalJson(`${tagEditor}?.getAttribute('role') === 'dialog' &&
-        ${tagInput} === document.activeElement && !document.querySelector('[data-editing-tag]')`),
-      { timeoutMs: 3_000, label: "untagged queued record opens the same popover with search focused" },
-    );
-    await review.send("Input.insertText", { text: "未保存的标签" });
-    await verifyRecordSwitch(readyRecords[2]);
-    await verifyRecordSwitch(readyRecords[0]);
-    await review.evalJson(`${addTagTrigger}.click()`);
-    await waitFor(
-      () => review.evalJson(`${tagInput}?.value === '' && ${tagInput} === document.activeElement`),
-      { timeoutMs: 3_000, label: "switching records resets the popover and its uncommitted search" },
-    );
-    await pressTagKey("Escape", 27);
-    await waitFor(
-      () => review.evalJson(`!${tagEditor} && ${addTagTrigger} === document.activeElement`),
-      { timeoutMs: 3_000, label: "Escape closes the popover and restores trigger focus" },
-    );
-    await verifyRecordSwitch(readyRecords[2]);
-    const editedThirdRecord = { ...readyRecords[2], text: "切换时自动保存的第三条正文" };
-    await editBeaconText(editedThirdRecord.text);
-    await verifyRecordSwitch(readyRecords[0]);
-    await waitFor(() => review.evalJson(`Array.from(document.querySelectorAll('aside button'))
-      .some((button) => button.textContent.includes(${JSON.stringify(editedThirdRecord.text)}))`),
-    { timeoutMs: 3_000, label: "switching records saves the draft to its own record" });
-    await verifyRecordSwitch(editedThirdRecord);
-    await verifyRecordSwitch(readyRecords[0]);
-    await editBeaconText(reviewEditText);
-    await waitForBeaconText(reviewEditText);
-    await waitFor(() => review.evalJson(`document.activeElement === ${bodyEditor} &&
-      document.querySelector('[role="status"]')?.textContent === '正文已自动保存'`),
-    { timeoutMs: 3_000, label: "typing pause autosaves without leaving the editor" });
-    await review.screenshot("smoke_review_text_edit.png");
-    await review.evalJson(`${bodyEditor}.blur()`);
 
-    await clickButtonByText("标为已阅", true);
-    await waitForUndoFade("已阅");
-    await waitFor(() => review.evalJson(`!document.querySelector('.qb-undo-toast')`), {
-      timeoutMs: 1_000, label: "mark-as-read undo disappears after fading",
-    });
-
-    const recordsFirstFrame = await review.evalJson(`(async () => {
-      const nav = document.querySelector('[aria-label="主视图切换"]');
-      [...nav.querySelectorAll('button')].find((button) => button.textContent.includes('全部记录')).click();
-      for (let frame = 0; frame < 30; frame++) {
-        await new Promise((resolve) => requestAnimationFrame(resolve));
-        if (!document.querySelector('.qb-search-box input')) continue;
-        const active = document.querySelector('.qb-record-item[data-active="true"]');
-        const bodies = document.querySelectorAll('textarea[aria-label="记录正文"]');
-        const notes = document.querySelectorAll('textarea[aria-label="Markdown 批注"]');
-        return bodies.length === 1 && notes.length === 1 && active?.textContent.includes(bodies[0].value);
-      }
-      return false;
-    })()`);
-    if (!recordsFirstFrame) throw new Error("Records view should show the selected row and its detail in the same frame");
+    // 验证未浏览新草稿高亮：点开查看后立即取消该条高亮，同时确认详情浮笺无左上角分组下拉且草稿态无「移回草稿」
+    const initialUnreadCount = await review.evalJson(`document.querySelectorAll('[data-drawer-card-id][data-unread="true"]').length`);
+    await openDrawerCard(readyRecords[0].text);
+    await verifyDrawerDetailContent(readyRecords[0]);
     await waitFor(
-      () =>
-        review.evalJson(
-          `Boolean(document.querySelector('input[placeholder*="搜索记过的问题"]'))`,
-        ),
-      { timeoutMs: 3_000, label: "Records tab search bar" },
+      () => review.evalJson(`!document.querySelector('[data-drawer-detail-group-picker="true"]') &&
+        !Array.from(document.querySelectorAll('[data-drawer-detail-modal="true"] button')).some((b) => b.innerText.trim() === '移回草稿') &&
+        document.querySelectorAll('[data-drawer-card-id][data-unread="true"]').length === ${initialUnreadCount - 1}`),
+      { timeoutMs: 3_000, label: "opening unread draft clears its highlight and omits group picker & move-to-draft button" },
     );
-    await review.screenshot("smoke_records.png");
-    for (const record of [readyRecords[1], editedThirdRecord]) {
-      if (record.imagePath) await verifyImageClip(record.text, true);
-      await verifyRecordSwitch(record);
-    }
-    console.log("[smoke] Screenshot card keeps its first-render bounds and thumbnail on both record paths.");
-    await verifyRecordSwitch(readyRecords[1]);
-    await verifySourceOnlyContext();
-    await verifyAiDisclosure();
-    console.log("[smoke] AI disclosure verified in both record views.");
-    await clickButtonByText(failedRecordText);
+    // 验证 Esc 优先关闭详情浮笺而非主窗口
+    await review.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('[data-drawer-detail-modal="true"]') && Boolean(document.querySelector('[data-drawer-workbench="true"]'))`),
+      { timeoutMs: 3_000, label: "Escape closes detail modal without closing main window" },
+    );
+
+    // 验证整理失败记录落在草稿组且详情浮笺底部原地展示无框「重新整理」
+    await openDrawerCard(failedRecordText);
     await waitFor(
       () => review.evalJson(`(() => {
         const footer = document.querySelector('footer.qb-detail-footer');
         const retry = footer?.querySelector('button[data-ai-trigger="failed"]');
-        const save = Array.from(footer?.querySelectorAll('button') ?? []).find((b) => b.innerText.trim() === '存为笔记');
-        if (!retry || !save) return false;
+        if (!retry) return false;
         const retryStyle = getComputedStyle(retry);
-        const retryRect = retry.getBoundingClientRect();
-        const saveRect = save.getBoundingClientRect();
         return retry.innerText.trim() === '重新整理' &&
-          retryRect.right < saveRect.left &&
           retryStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
           retryStyle.borderTopColor === 'rgba(0, 0, 0, 0)';
       })()`),
-      { timeoutMs: 3_000, label: "failed record shows borderless retry trigger to the left of save button" },
+      { timeoutMs: 3_000, label: "failed draft opens with borderless retry trigger in detail modal" },
     );
-    await verifyRecordSwitch(readyRecords[1]);
-    console.log("[smoke] Failed record footer layout verified.");
-    // 标题下的只读标签仍可筛选，编辑在独立浮层内完成。
+    await closeDrawerModal();
+    console.log("[smoke] Unread draft highlight clearing and failed draft retry trigger verified.");
+
+    // 验证轻量「+ 写草稿」浮笺：取消不留空条，输入保存落入草稿组（已读不误亮）
+    const cardCountBeforeCompose = await review.evalJson(`document.querySelectorAll('[data-drawer-card-id]').length`);
+    await review.evalJson(`document.querySelector('[data-compose-draft-btn="true"]').click()`);
     await waitFor(
-      () => review.evalJson(`Boolean(document.querySelector('button[data-topic-tag="心流"]')) &&
-        !document.querySelector('button[aria-label="移除标签 心流"]')`),
-      { timeoutMs: 3_000, label: "read-only topic tag below title without delete button" },
+      () => review.evalJson(`Boolean(document.querySelector('[data-compose-draft-modal="true"]'))`),
+      { timeoutMs: 3_000, label: "compose draft modal opens" },
     );
-    await review.evalJson(`document.querySelector('button[data-topic-tag="心流"]').click()`);
-    const recordsSearch = `document.querySelector('.qb-search-box input')`;
+    await clickButtonByText("取消", true);
     await waitFor(
-      () =>
-        review.evalJson(`(() => {
-          const search = ${recordsSearch};
-          const chip = document.querySelector('[data-selected-tag="心流"]');
-          const tagBtn = document.querySelector('button[data-topic-tag="心流"]');
-          const clearBtn = document.querySelector('button[aria-label="清空搜索"]');
-          const items = Array.from(document.querySelectorAll('aside button'));
-          return search?.value === '' &&
-            Boolean(chip) &&
-            tagBtn?.getAttribute('data-active') === 'true' &&
-            Boolean(clearBtn) &&
-            items.length === 1 &&
-            items[0].textContent.includes(${JSON.stringify(readyRecords[1].text)});
-        })()`),
-      { timeoutMs: 3_000, label: "clicking a topic tag mounts an inline search token and filters records" },
+      () => review.evalJson(`!document.querySelector('[data-compose-draft-modal="true"]') &&
+        document.querySelectorAll('[data-drawer-card-id]').length === ${cardCountBeforeCompose}`),
+      { timeoutMs: 3_000, label: "cancelling empty compose draft modal leaves no record" },
     );
-    await review.evalJson(`document.querySelector('button[data-topic-tag="心流"]').click()`);
+    await review.evalJson(`document.querySelector('[data-compose-draft-btn="true"]').click()`);
     await waitFor(
-      () =>
-        review.evalJson(`(() => {
-          const chip = document.querySelector('[data-selected-tag="心流"]');
-          const items = document.querySelectorAll('aside button');
-          return !chip && items.length >= 3;
-        })()`),
-      { timeoutMs: 3_000, label: "clicking the active topic tag clears the inline tag token" },
+      () => review.evalJson(`Boolean(document.querySelector('[data-compose-draft-title="true"]'))`),
+      { timeoutMs: 3_000, label: "compose draft modal reopens" },
     );
+    const composedText = "主工作台随手写下的新草稿";
+    await review.send("Input.insertText", { text: composedText });
+    await review.evalJson(`document.querySelector('[data-compose-draft-submit="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('[data-compose-draft-modal="true"]') &&
+        Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((c) => c.textContent.includes(${JSON.stringify(composedText)}) && c.getAttribute('data-unread') !== 'true')`),
+      { timeoutMs: 3_000, label: "saved compose draft lands in draft group as read" },
+    );
+    console.log("[smoke] Lightweight compose-draft modal verified cleanly.");
+
+    const simulateDragDrop = async (sourceSelector, targetSelector, opts = {}) => {
+      const ok = await review.evalJson(`(async () => {
+        const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+        const src = document.querySelector(${JSON.stringify(sourceSelector)});
+        const dst = document.querySelector(${JSON.stringify(targetSelector)});
+        if (!src || !dst) return false;
+        const dt = new DataTransfer();
+        const rect = dst.getBoundingClientRect();
+        const sourceRect = src.getBoundingClientRect();
+        const sourcePoint = {
+          clientX: Math.round(sourceRect.left + sourceRect.width / 2),
+          clientY: Math.round(sourceRect.top + sourceRect.height / 2),
+        };
+        const yRatio = ${opts.yRatio === undefined ? "null" : JSON.stringify(opts.yRatio)};
+        const coords = yRatio === null
+          ? {}
+          : { clientX: Math.round(rect.left + rect.width / 2), clientY: Math.round(rect.top + rect.height * yRatio) };
+        const drag = (element, type, point) => element.dispatchEvent(new DragEvent(type, {
+          bubbles: true, cancelable: true, dataTransfer: dt, ...point,
+        }));
+        const checkPreview = ${Boolean(opts.checkReorderPreview)};
+        const sourceRow = src.closest('[data-drawer-bucket-slot]');
+        const targetRow = dst.closest('[data-drawer-bucket-slot]');
+        const sourceBounds = sourceRow?.getBoundingClientRect();
+        const targetBounds = targetRow?.getBoundingClientRect();
+        const appearance = () => {
+          const { opacity, filter } = getComputedStyle(dst);
+          return opacity + ' / ' + filter;
+        };
+        const restingAppearance = checkPreview ? appearance() : null;
+        const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const releaseDuringReorder = ${Boolean(opts.releaseDuringReorder)} && !reducedMotion;
+        let releaseMotion = null;
+        let settledTop = null;
+        drag(src, 'dragstart', sourcePoint);
+        await frame();
+        await frame();
+        if (checkPreview) {
+          drag(src, 'dragover', sourcePoint);
+          await frame();
+          await frame();
+        }
+        drag(dst, 'dragover', coords);
+        await frame();
+        if (checkPreview) {
+          const list = sourceRow.parentElement;
+          const placeholder = list.querySelector('[data-drawer-reorder-placeholder]');
+          if (!placeholder || list.querySelectorAll('[data-drawer-reorder-placeholder]').length !== 1 ||
+              getComputedStyle(src).visibility !== 'hidden' || list.querySelector('[data-drawer-reorder-line]')) {
+            throw new Error('Expected one placeholder, a hidden source, and no insertion line');
+          }
+          await frame();
+          const animations = [...sourceRow.getAnimations(), ...targetRow.getAnimations()];
+          if (!reducedMotion &&
+              !animations.some((animation) => animation.transitionProperty === 'top')) {
+            throw new Error('The rows should move through a relative-position transition');
+          }
+          const movesDown = sourceBounds.top < targetBounds.top;
+          if (releaseDuringReorder) {
+            const shift = targetRow.getAnimations().find((animation) => animation.transitionProperty === 'top');
+            if (!shift) throw new Error('Expected the neighboring row to still be moving');
+            shift.pause();
+            await shift.ready;
+            shift.currentTime = 90;
+            const direction = movesDown ? -1 : 1;
+            const rowPitch = sourceBounds.height + parseFloat(getComputedStyle(list).rowGap);
+            const end = targetBounds.top + direction * rowPitch;
+            const start = targetRow.getBoundingClientRect().top;
+            if ((start - targetBounds.top) * direction < 2 || (end - start) * direction < 2) {
+              throw new Error('Expected the neighboring row to be between its original and final positions');
+            }
+            releaseMotion = { direction, start, end, shift };
+          } else {
+            await Promise.allSettled(animations.map((animation) => animation.finished));
+            const previewTop = placeholder.getBoundingClientRect().top;
+            drag(list, 'dragover', coords);
+            await frame();
+            const slot = placeholder.getBoundingClientRect();
+            const expectedTop = movesDown ? targetBounds.bottom - sourceBounds.height : targetBounds.top;
+            const movement = targetRow.getBoundingClientRect().top - targetBounds.top;
+            if (Math.abs(slot.height - sourceRect.height) > 1 || Math.abs(slot.width - sourceRect.width) > 1 ||
+                Math.abs(previewTop - expectedTop) > 2 || Math.abs(previewTop - slot.top) > 1 ||
+                (movesDown ? movement >= -sourceBounds.height : movement <= sourceBounds.height)) {
+              throw new Error('Placeholder must match the source, stay steady, and make a full row of space');
+            }
+            if (!${Boolean(opts.cancel)}) settledTop = targetRow.getBoundingClientRect().top;
+          }
+        }
+        const appearanceBeforeRelease = checkPreview ? appearance() : null;
+        let originalShiftFinished = false;
+        if (releaseMotion) {
+          void releaseMotion.shift.finished.then(() => { originalShiftFinished = true; }, () => {});
+        }
+        if (!${Boolean(opts.cancel)}) drag(dst, 'drop', coords);
+        drag(src, 'dragend', coords);
+        if (releaseMotion) releaseMotion.shift.play();
+        if (checkPreview) {
+          const appearances = [];
+          const positions = [];
+          const rail = targetRow.closest('.qb-drawer-rail-list');
+          const releaseTime = performance.now();
+          do {
+            await frame();
+            appearances.push(appearance());
+            if (releaseMotion) positions.push(targetRow.getBoundingClientRect().top);
+            if (settledTop !== null && Math.abs(targetRow.getBoundingClientRect().top - settledTop) > 0.02) {
+              throw new Error('A fully settled neighboring row changes its position on release');
+            }
+            if (getComputedStyle(targetRow).transform !== 'none') {
+              throw new Error('The neighboring row switches to a transform on release');
+            }
+          } while (performance.now() - releaseTime < 240);
+          if (appearanceBeforeRelease !== restingAppearance || appearances.some((value) => value !== restingAppearance)) {
+            throw new Error('Neighbor appearance changes on release: resting ' + restingAppearance +
+              ', before release ' + appearanceBeforeRelease + ', after release ' + appearances.join(', '));
+          }
+          if (releaseMotion) {
+            const { direction, start, end } = releaseMotion;
+            const reversesOrOvershoots = positions.some((position, index) =>
+              (position - (positions[index - 1] ?? start)) * direction < -1 ||
+              (position - end) * direction > 1,
+            );
+            if (!originalShiftFinished || reversesOrOvershoots || Math.abs(positions.at(-1) - end) > 1) {
+              throw new Error('Neighbor jumps on release: ' + JSON.stringify({ start, end, positions }));
+            }
+          }
+          const hoverSuppressed = () => rail.hasAttribute('data-bucket-hover-suppressed');
+          const movePointer = (point) => targetRow.dispatchEvent(new PointerEvent('pointermove', {
+            ...point, pointerType: 'mouse', bubbles: true,
+          }));
+          if (!hoverSuppressed()) throw new Error('Hover was restored before the pointer moved');
+          movePointer(coords);
+          await frame();
+          if (!hoverSuppressed()) throw new Error('An unmoved pointer restored hover');
+          movePointer({ ...coords, clientX: coords.clientX + 3 });
+          await frame();
+          if (hoverSuppressed()) throw new Error('Moving the pointer should restore hover');
+        }
+        return true;
+      })()`);
+      if (!ok) throw new Error(`Drag/drop failed: ${sourceSelector} -> ${targetSelector}`);
+      await sleep(220);
+    };
+
+    // 切至下方抽屉「未分组」，验证 14 天过期草稿已自动静默沉降，并验证第二条记录截图缓存复用、来源卡片与 AI 线索半窗
+    await review.evalJson(`document.querySelector('[data-drawer-unfiled="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-unfiled="true"]')?.getAttribute('data-selected') === 'true' &&
+        Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((c) => c.textContent.includes(${JSON.stringify(staleDraftText)}) && c.textContent.includes('自然沉降')) &&
+        Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((c) => c.textContent.includes(${JSON.stringify(drawerSecondRecord.text)}))`),
+      { timeoutMs: 4_000, label: "unfiled drawer shows 14-day settled draft and archived records" },
+    );
+    await openDrawerCard(drawerSecondRecord.text);
+    await verifyDrawerDetailContent(drawerSecondRecord);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('.qb-context-clip button.qb-context-thumb img')?.naturalWidth)`),
+      { timeoutMs: 3_000, label: "drawer detail modal reuses stored screenshot thumbnail" },
+    );
+    await verifySourceContext(true);
+    await verifyAiDisclosure();
+
+    await review.evalJson(`document.querySelector('[data-drawer-detail-modal="true"] button[aria-label="复制"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-drawer-detail-modal="true"] button[aria-label="已复制"]'))`),
+      { timeoutMs: 3_000, label: "drawer detail copy writes to the clipboard" },
+    );
+    const copiedMarkdown = execFileSync("powershell.exe", [
+      "-NoProfile", "-STA", "-Command",
+      "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); Get-Clipboard -Raw",
+    ], { encoding: "utf8" });
+    if (![drawerSecondRecord.text, drawerSecondRecord.note, drawerSecondRecord.sourceAnchor].every((part) => copiedMarkdown.includes(part)) ||
+        ["测试问题", "测试线索", "测试类比内容", "AI 辅助线索"].some((part) => copiedMarkdown.includes(part))) {
+      throw new Error("Drawer detail clipboard should keep the original record, source and note without AI clues");
+    }
+    console.log("[smoke] Drawer detail clipboard content verified.");
+
+    // 在浮笺中点击只读标签「认知架构」，验证底层挂载标签筛选芯片
+    await review.evalJson(`document.querySelector('button[data-topic-tag="认知架构"]').click()`);
+    await waitFor(() => review.evalJson(`Boolean(document.querySelector('[data-selected-tag="认知架构"]')) &&
+      document.querySelectorAll('[data-drawer-card-id]').length >= 2`),
+    { timeoutMs: 3_000, label: "clicking a detail tag filters unified workbench cards" });
+    await closeDrawerModal();
+    await clearDrawerSearch();
+
+    // 连续切换与编辑后立即切走回归（浮笺内编辑批注后立即点下一条再切回，确认写回原记录）
+    await openDrawerCard(drawerSecondRecord.text);
+    const updatedDrawerNote = "抽屉浮笺立即切走保存的批注";
+    await review.evalJson(`(() => {
+      const note = document.querySelector('[data-drawer-detail-modal="true"] textarea[aria-label="Markdown 批注"]');
+      note.focus();
+      note.select();
+    })()`);
+    await review.send("Input.insertText", { text: updatedDrawerNote });
+    await review.evalJson(`document.querySelector('button[aria-label="上一条记录"]')?.click() || document.querySelector('button[aria-label="下一条记录"]')?.click()`);
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-detail-modal="true"] textarea[aria-label="记录正文"]')?.value !== ${JSON.stringify(drawerSecondRecord.text)}`),
+      { timeoutMs: 3_000, label: "switch away from edited drawer detail immediately" },
+    );
+    await closeDrawerModal();
+    await openDrawerCard(drawerSecondRecord.text);
+    await verifyDrawerDetailContent({ text: drawerSecondRecord.text, note: updatedDrawerNote });
+    console.log("[smoke] Detail modal switch, screenshot cache, AI disclosure and immediate-switch autosave verified.");
+
+    // 标签浮层回归（在抽屉详情浮笺内完成复用、新建、删除 5 秒撤销与点正文关闭）
     const editTagTrigger = `document.querySelector('button[aria-label="编辑标签"]')`;
-    const tagLayout = `JSON.stringify([${bodyEditor}, document.querySelector('button[data-topic-tag="心流"]'),
-      document.querySelector('textarea[aria-label="Markdown 批注"]')].map((element) => {
-        const { x, y, width, height } = element.getBoundingClientRect();
-        return [x, y, width, height];
-      }))`;
-    const beforeTagEditor = await review.evalJson(tagLayout);
     await review.evalJson(`${editTagTrigger}.click()`);
     await waitFor(
-      () => review.evalJson(`(() => {
-        const panel = ${tagEditor};
-        if (!panel || document.activeElement !== ${tagInput}) return false;
-        const box = panel.getBoundingClientRect();
-        const row = ${editTagTrigger}.parentElement.getBoundingClientRect();
-        return ${tagLayout} === ${JSON.stringify(beforeTagEditor)} &&
-          Math.abs(box.left - row.left) <= 1 &&
-          box.width <= 310 && box.right <= innerWidth && box.bottom <= innerHeight &&
-          Boolean(panel.querySelector('[data-tag-suggestion="协作设计"]'));
-      })()`),
-      { timeoutMs: 3_000, label: "popover aligns with tag row, keeps the layout stable and shows reusable tags" },
+      () => review.evalJson(`Boolean(${tagEditor}) && document.activeElement === ${tagInput} &&
+        Boolean(${tagEditor}.querySelector('[data-tag-suggestion]'))`),
+      { timeoutMs: 3_000, label: "drawer detail tag popover opens with reusable suggestions" },
     );
     await review.screenshot("smoke_tag_popover.png");
-    await review.send("Input.insertText", { text: "协作" });
+    await review.send("Input.insertText", { text: "档甲" });
+    await waitFor(
+      () => review.evalJson(`Boolean(${tagEditor}?.querySelector('[data-tag-suggestion="归档甲"]'))`),
+      { timeoutMs: 3_000, label: "tag search finds the full reusable tag" },
+    );
     await pressTagKey("ArrowDown", 40);
     await pressTagKey("Enter", 13);
     await waitFor(
-      () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="协作设计"]')) && ${tagInput}?.value === ''`),
-      { timeoutMs: 3_000, label: "keyboard selects the full reusable label rather than creating the search prefix" },
+      () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="归档甲"]')) && ${tagInput}?.value === ''`),
+      { timeoutMs: 3_000, label: "keyboard adds full reusable tag in drawer detail" },
     );
     await review.send("Input.insertText", { text: "职场" });
     await pressTagKey("Enter", 13);
     await waitFor(
       () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="职场"]')) &&
-        Boolean(document.querySelector('button[data-topic-tag="职场"]')) && ${tagInput}?.value === ''`),
-      { timeoutMs: 3_000, label: "new tag renders immediately in the popover and read-only row" },
+        Boolean(document.querySelector('button[data-topic-tag="职场"]'))`),
+      { timeoutMs: 3_000, label: "new tag renders immediately in drawer detail" },
     );
     await review.evalJson(`document.querySelector('button[aria-label="移除标签 职场"]').click()`);
     await waitFor(
       () => review.evalJson(`!document.querySelector('[data-editing-tag="职场"]') &&
         document.querySelector('[role="status"]')?.textContent === '已移除 #职场'`),
-      { timeoutMs: 3_000, label: "removing tag shows 5s undo toast" },
+      { timeoutMs: 3_000, label: "removing tag shows 5s undo toast in drawer detail" },
     );
     await review.send("Input.insertText", { text: "之后新增" });
     await pressTagKey("Enter", 13);
     await waitFor(
       () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="之后新增"]'))`),
-      { timeoutMs: 3_000, label: "add another tag before undoing a removal" },
+      { timeoutMs: 3_000, label: "add another tag before undoing removal" },
     );
     await clickButtonByText("撤销", true);
     await waitFor(
       () => review.evalJson(`Boolean(document.querySelector('[data-editing-tag="职场"]')) &&
         Boolean(document.querySelector('[data-editing-tag="之后新增"]'))`),
-      { timeoutMs: 3_000, label: "undo restores only the removed tag and keeps the subsequent addition" },
+      { timeoutMs: 3_000, label: "undo restores removed tag and keeps subsequent addition" },
     );
     const titlePoint = await review.evalJson(`(() => {
       const box = ${bodyEditor}.getBoundingClientRect();
@@ -1275,16 +1461,20 @@ async function run() {
     await review.send("Input.dispatchMouseEvent", { ...titlePoint, type: "mouseReleased", button: "left", clickCount: 1 });
     await waitFor(
       () => review.evalJson(`!${tagEditor} && Boolean(document.querySelector('button[data-topic-tag="职场"]'))`),
-      { timeoutMs: 3_000, label: "clicking the document closes the editor and keeps saved tags" },
+      { timeoutMs: 3_000, label: "clicking document closes tag editor in drawer detail" },
     );
-    console.log("[smoke] Tag popover layout, keyboard, reuse, save, dismiss and targeted undo verified in both record views.");
-    await review.evalJson(`${recordsSearch}.focus()`);
-    await review.send("Input.insertText", { text: reviewEditText });
-    await waitForBeaconText(reviewEditText);
+    await closeDrawerModal();
+
+    // 切回上方「草稿」，编辑正文并导出本地 Markdown；导出后自动进入下方抽屉「未分组」且卡片右下角不外显导出标记
+    await review.evalJson(`document.querySelector('[data-drawer-draft="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((c) => c.textContent.includes(${JSON.stringify(readyRecords[0].text)}))`),
+      { timeoutMs: 3_000, label: "draft view lists ready record before export" },
+    );
+    await openDrawerCard(readyRecords[0].text);
     await editBeaconText(recordsEditText);
     await review.evalJson(`${bodyEditor}.blur()`);
-    await clickButtonByText("存为笔记", true);
-    await waitForBeaconText(recordsEditText, false);
+    await clickButtonByText("导出", true);
     const exportDir = path.join(tmpDir, "export");
     await waitFor(
       () => fs.readdirSync(exportDir).some((file) =>
@@ -1292,66 +1482,445 @@ async function run() {
         fs.readFileSync(path.join(exportDir, file), "utf8").includes(`# ${recordsEditText}\n`)),
       { timeoutMs: 3_000, label: "Markdown export uses the edited record text" },
     );
+    await closeDrawerModal();
+    await review.evalJson(`document.querySelector('[data-drawer-unfiled="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((card) =>
+        card.textContent.includes(${JSON.stringify(recordsEditText)}) && !card.querySelector('[data-exported-dot="true"]'))`),
+      { timeoutMs: 3_000, label: "exported card lands in drawer unfiled with updated text and without card-level exported badge" },
+    );
+    // 验证 B2-1 去框轻脊卡片：带图记录显示缩略图且不含「纯独立念头」冗余字样，点击底脚轻复制图标不触发详情浮笺
+    await waitFor(
+      () => review.evalJson(`(() => {
+        const cards = Array.from(document.querySelectorAll('[data-drawer-card-id]'));
+        const imgCard = cards.find((c) => c.textContent.includes(${JSON.stringify(drawerSecondRecord.text)}));
+        const img = imgCard?.querySelector('[data-drawer-card-thumb="true"] img');
+        const noPureFiller = cards.every((c) => !c.textContent.includes('纯独立念头'));
+        return Boolean(img?.naturalWidth) && noPureFiller;
+      })()`),
+      { timeoutMs: 4_000, label: "B2-1 drawer card renders quiet thumbnail and omits pure-thought filler text" },
+    );
     await review.evalJson(`(() => {
-      const search = ${recordsSearch};
-      search.focus();
-      search.select();
+      const btn = document.querySelector('[data-card-copy-btn]');
+      if (!btn) throw new Error('Drawer card copy icon button missing');
+      btn.click();
     })()`);
-    await review.send("Input.insertText", { text: recordsEditText });
-    await waitForBeaconText(recordsEditText);
-    console.log("[smoke] Inline autosave, search after editing and Markdown export verified.");
-    await review.evalJson(`(() => {
-      const search = ${recordsSearch};
-      search.focus();
-      search.select();
-    })()`);
-    await review.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", windowsVirtualKeyCode: 8 });
-    await review.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", windowsVirtualKeyCode: 8 });
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-card-copy-btn][data-copied="true"]')) &&
+        !document.querySelector('[data-drawer-detail-modal="true"]')`),
+      { timeoutMs: 3_000, label: "clicking light copy icon marks copied without opening detail modal" },
+    );
+    await review.screenshot("smoke_drawer_exported_status.png");
+    console.log("[smoke] Drawer inline autosave, tag popover, B2-1 card thumb/copy and Markdown export verified.");
 
-    const isRestoredRecordVisible = () => review.evalJson(`
-      document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
-      document.querySelector('textarea[aria-label="Markdown 批注"]')?.value === ${JSON.stringify(deletedRecordNote)} &&
-      Boolean(document.querySelector('button[aria-label="恢复到待批阅"]')) &&
-      Boolean(document.querySelector('button[aria-label="复制 Markdown"]'))
-    `);
+    // 抽屉分组全链路：新建、改名、移入、搜索联动、换序、中央落点取消和删组退回未分组
+    const createAndRenameGroup = async (nextName) => {
+      await review.evalJson(`document.querySelector('[data-drawer-create-group="true"]').click()`);
+      await waitFor(
+        () => review.evalJson(`Boolean(document.querySelector('input[aria-label="分组名称"]'))`),
+        { timeoutMs: 3_000, label: `group rename input appears for "${nextName}"` },
+      );
+      await review.evalJson(`(() => {
+        const input = document.querySelector('input[aria-label="分组名称"]');
+        input.focus();
+        input.select();
+      })()`);
+      await review.send("Input.insertText", { text: nextName });
+      await pressTagKey("Enter", 13);
+      await waitFor(
+        () => review.evalJson(`Boolean(document.querySelector('[data-drawer-group-name=${JSON.stringify(nextName)}]')) &&
+          !document.querySelector('input[aria-label="分组名称"]')`),
+        { timeoutMs: 3_000, label: `drawer group "${nextName}" persisted` },
+      );
+    };
+
+    await createAndRenameGroup("AI 提示词");
+    await createAndRenameGroup("问题排查");
+
+    // 回到草稿组，通过拖拽将 recordsEditText 移入「AI 提示词」
+    await review.evalJson(`document.querySelector('[data-drawer-ungrouped="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((el) => el.textContent.includes(${JSON.stringify(recordsEditText)}))`),
+      { timeoutMs: 3_000, label: "draft group lists edited record" },
+    );
+    const firstMovedCardId = await review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]'))
+      .find((el) => el.textContent.includes(${JSON.stringify(recordsEditText)}))?.getAttribute('data-drawer-card-id')`);
+    await simulateDragDrop(
+      `[data-drawer-card-id="${firstMovedCardId}"]`,
+      `[data-drawer-group-name="AI 提示词"]`,
+    );
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-group-name="AI 提示词"] [data-drawer-group-badge]')?.textContent.trim() === '1'`),
+      { timeoutMs: 3_000, label: "AI 提示词 group count increments to 1" },
+    );
+
+    // 点选「AI 提示词」，验证左卡具备极淡专属色底 data-palette="amber"
+    await review.evalJson(`document.querySelector('[data-drawer-group-name="AI 提示词"]').click()`);
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-group-name="AI 提示词"]')?.classList.contains('is-selected') &&
+        document.querySelector('[data-drawer-card-id]')?.getAttribute('data-palette') === 'amber'`),
+      { timeoutMs: 3_000, label: "selected group highlights stack and tints left card with amber palette" },
+    );
+
+    // 切回未归类，通过拖拽将 drawerSecondRecord 移入「问题排查」
+    await review.evalJson(`document.querySelector('[data-drawer-ungrouped="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((el) => el.textContent.includes(${JSON.stringify(drawerSecondRecord.text)}))`),
+      { timeoutMs: 3_000, label: "ungrouped view lists drawerSecondRecord" },
+    );
+    const secondCardId = await review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]'))
+      .find((el) => el.textContent.includes(${JSON.stringify(drawerSecondRecord.text)}))?.getAttribute('data-drawer-card-id')`);
+    await simulateDragDrop(
+      `[data-drawer-card-id="${secondCardId}"]`,
+      `[data-drawer-group-name="问题排查"]`,
+    );
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-group-name="问题排查"] [data-drawer-group-badge]')?.textContent.trim() === '1'`),
+      { timeoutMs: 3_000, label: "dragging card into 问题排查 updates group count to 1" },
+    );
+    await review.screenshot("smoke_drawer_groups.png");
+
+    // 校验搜索框无右侧快捷键徽章，且上方「草稿」微散纸叠、暖金分界线、下方「未分组」素纸叠与自定义分组左右严丝合缝对齐
+    const drawerLayoutCheck = await review.evalJson(`(() => {
+      const hasSearchKbd = Boolean(document.querySelector('.qb-search-box kbd'));
+      const draft = document.querySelector('[data-drawer-draft="true"]');
+      const divider = document.querySelector('[data-drawer-gold-divider="true"]');
+      const unfiled = document.querySelector('[data-drawer-unfiled="true"]');
+      const group = document.querySelector('[data-drawer-group-name="AI 提示词"]');
+      if (!draft || !divider || !unfiled || !group) return { ok: false, reason: 'missing stack nodes' };
+      const dRect = draft.getBoundingClientRect();
+      const divRect = divider.getBoundingClientRect();
+      const uRect = unfiled.getBoundingClientRect();
+      const gRect = group.getBoundingClientRect();
+      const maxLeftDiff = Math.max(
+        Math.abs(dRect.left - uRect.left),
+        Math.abs(dRect.left - gRect.left),
+        Math.abs(dRect.left - divRect.left),
+      );
+      const maxRightDiff = Math.max(
+        Math.abs(dRect.right - uRect.right),
+        Math.abs(dRect.right - gRect.right),
+        Math.abs(dRect.right - divRect.right),
+      );
+      const isLooseDraft = draft.classList.contains('is-draft-loose');
+      const isUnfiledStack = unfiled.classList.contains('qb-drawer-stack');
+      return {
+        ok: !hasSearchKbd && isLooseDraft && isUnfiledStack && maxLeftDiff <= 1 && maxRightDiff <= 1,
+        hasSearchKbd,
+        isLooseDraft,
+        isUnfiledStack,
+        maxLeftDiff,
+        maxRightDiff,
+      };
+    })()`);
+    if (!drawerLayoutCheck.ok) {
+      throw new Error(`Drawer layout/style check failed: ${JSON.stringify(drawerLayoutCheck)}`);
+    }
+
+    await setSidebarSearch("问题排查");
+    await waitFor(
+      () => review.evalJson(`${sidebarSearch}?.value === '问题排查' &&
+        !document.querySelector('[data-drawer-card-id="${secondCardId}"]') &&
+        document.querySelector('[data-drawer-group-name="问题排查"]')?.classList.contains('search-miss')`),
+      { timeoutMs: 3_000, label: "group name alone does not match its record in workbench search" },
+    );
+
+    // 多词乱序搜索 + 右翼命中分布联动、向 0 命中分组拖入卡片与二次聚焦
+    await setSidebarSearch("第二条 抽屉");
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-rail="true"]')?.innerText.includes('命中分布') &&
+        document.querySelector('[data-drawer-group-name="问题排查"] [data-drawer-group-badge]')?.textContent.includes('命中 1') &&
+        document.querySelector('[data-drawer-group-name="AI 提示词"]')?.classList.contains('search-miss') &&
+        document.querySelectorAll('[data-drawer-card-id]').length === 1`),
+      { timeoutMs: 3_000, label: "multi-word unordered search updates right rail hit distribution and dims misses" },
+    );
+    // 搜索态把命中卡片拖入 0 命中（search-miss）分组「AI 提示词」，再拖回「问题排查」
+    await simulateDragDrop(
+      `[data-drawer-card-id="${secondCardId}"]`,
+      `[data-drawer-group-name="AI 提示词"]`,
+    );
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-group-name="AI 提示词"] [data-drawer-group-badge]')?.textContent.includes('命中 1') &&
+        !document.querySelector('[data-drawer-group-name="AI 提示词"]')?.classList.contains('search-miss') &&
+        document.querySelector('[data-drawer-group-name="问题排查"]')?.classList.contains('search-miss')`),
+      { timeoutMs: 3_000, label: "dragging matched card into 0-hit group works during search" },
+    );
+    await simulateDragDrop(
+      `[data-drawer-card-id="${secondCardId}"]`,
+      `[data-drawer-group-name="问题排查"]`,
+    );
+    await waitFor(
+      () => review.evalJson(`document.querySelector('[data-drawer-group-name="问题排查"] [data-drawer-group-badge]')?.textContent.includes('命中 1') &&
+        document.querySelector('[data-drawer-group-name="AI 提示词"]')?.classList.contains('search-miss')`),
+      { timeoutMs: 3_000, label: "dragging matched card back into original group during search" },
+    );
+    // 点击命中分组二次聚焦，再点取消
+    await review.evalJson(`document.querySelector('[data-drawer-group-name="问题排查"]').click()`);
+    await waitFor(
+      () => review.evalJson(`document.body.innerText.includes('看全部命中')`),
+      { timeoutMs: 3_000, label: "clicking matched group enters secondary search focus" },
+    );
+    await clearDrawerSearch();
+
+    // 验证「未分组」与自定义分组均可拖拽换序。
+    const initialDrawerOrder = await review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-bucket-item]')).map((el) => el.getAttribute('data-drawer-bucket-item'))`);
+    if (initialDrawerOrder.length >= 3) {
+      const firstCustomId = initialDrawerOrder.find((item) => item !== "unfiled");
+      const lastBucket = initialDrawerOrder[initialDrawerOrder.length - 1];
+      // 把「未分组」拖到最后一个分组下方
+      await simulateDragDrop(
+        `[data-drawer-bucket-item="unfiled"]`,
+        `[data-drawer-bucket-item="${lastBucket}"]`,
+        { yRatio: 0.9 },
+      );
+      await waitFor(
+        () => review.evalJson(`(() => {
+          const items = Array.from(document.querySelectorAll('[data-drawer-bucket-item]')).map((el) => el.getAttribute('data-drawer-bucket-item'));
+          return items[items.length - 1] === 'unfiled';
+        })()`),
+        { timeoutMs: 3_000, label: "dragging unfiled to bottom reorders unfiled bucket" },
+      );
+      // 再把「未分组」拖回第一个自定义分组上方，恢复原有位置
+      await simulateDragDrop(
+        `[data-drawer-bucket-item="unfiled"]`,
+        `[data-drawer-bucket-item="${firstCustomId}"]`,
+        { yRatio: 0.1 },
+      );
+      await waitFor(
+        () => review.evalJson(`(() => {
+          const items = Array.from(document.querySelectorAll('[data-drawer-bucket-item]')).map((el) => el.getAttribute('data-drawer-bucket-item'));
+          return items[0] === 'unfiled';
+        })()`),
+        { timeoutMs: 3_000, label: "dragging unfiled back to top restores order" },
+      );
+    }
+
+    // 把位于下方的自定义分组拖到上方分组上缘，验证顺序切换。
+    const initialGroupOrder = await review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-group-name]')).map((el) => el.getAttribute('data-drawer-group-name'))`);
+    if (initialGroupOrder.length >= 2) {
+      const [firstGroupName, secondGroupName] = initialGroupOrder;
+      await simulateDragDrop(
+        `[data-drawer-group-name="${secondGroupName}"]`,
+        `[data-drawer-group-name="${firstGroupName}"]`,
+        { yRatio: 0.1 },
+      );
+      await waitFor(
+        () => review.evalJson(`(() => {
+          const names = Array.from(document.querySelectorAll('[data-drawer-group-name]')).map((el) => el.getAttribute('data-drawer-group-name'));
+          return names[0] === ${JSON.stringify(secondGroupName)} && names[1] === ${JSON.stringify(firstGroupName)};
+        })()`),
+        { timeoutMs: 3_000, label: "dragging group to upper edge reorders groups" },
+      );
+    }
+
+    const drawerOrder = `Array.from(document.querySelectorAll('[data-drawer-bucket-item]')).map((el) => el.getAttribute('data-drawer-bucket-item')).join(',')`;
+    const orderBeforeCancel = await review.evalJson(drawerOrder);
+    const [upperGroupId, lowerGroupId] = orderBeforeCancel.split(',').filter((id) => id !== 'unfiled');
+    const upperGroup = `[data-drawer-bucket-item="${upperGroupId}"]`;
+    const lowerGroup = `[data-drawer-bucket-item="${lowerGroupId}"]`;
+    await review.evalJson(`(async () => {
+      document.querySelector(${JSON.stringify(upperGroup)}).click();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const neighbor = document.querySelector(${JSON.stringify(lowerGroup)});
+      await Promise.allSettled(neighbor.getAnimations().map((animation) => animation.finished));
+    })()`);
+    await simulateDragDrop(upperGroup, lowerGroup, { yRatio: 0.5, checkReorderPreview: true, cancel: true });
+    await waitFor(
+      () => review.evalJson(`${drawerOrder} === ${JSON.stringify(orderBeforeCancel)} &&
+        !document.querySelector('[data-drawer-reorder-placeholder], [data-reorder-source]')`),
+      { timeoutMs: 3_000, label: "canceling a reorder restores the original order and clears the placeholder" },
+    );
+    await simulateDragDrop(
+      upperGroup,
+      lowerGroup,
+      { yRatio: 0.5, checkReorderPreview: true, releaseDuringReorder: true },
+    );
+    await waitFor(
+      () => review.evalJson(`${drawerOrder} === ${JSON.stringify(`unfiled,${lowerGroupId},${upperGroupId}`)} &&
+        !document.querySelector('[data-drawer-reorder-placeholder], [data-reorder-source]') &&
+        document.querySelector('[data-drawer-group-name="AI 提示词"] [data-drawer-group-badge]')?.textContent.trim() === '1' &&
+        document.querySelector('[data-drawer-group-name="问题排查"] [data-drawer-group-badge]')?.textContent.trim() === '1'`),
+      { timeoutMs: 3_000, label: "dropping on the placeholder commits the preview order and keeps both groups" },
+    );
+    await simulateDragDrop(lowerGroup, upperGroup, { yRatio: 0.5, checkReorderPreview: true });
+    await waitFor(
+      () => review.evalJson(`${drawerOrder} === ${JSON.stringify(orderBeforeCancel)}`),
+      { timeoutMs: 3_000, label: "settled placeholder commits without moving the neighboring row again" },
+    );
+    for (const [groupName, cardId] of [["AI 提示词", firstMovedCardId], ["问题排查", secondCardId]]) {
+      await review.evalJson(`document.querySelector('[data-drawer-group-name=${JSON.stringify(groupName)}]').click()`);
+      await waitFor(
+        () => review.evalJson(`document.querySelector('[data-drawer-card-id]')?.getAttribute('data-drawer-card-id') === ${JSON.stringify(cardId)}`),
+        { timeoutMs: 3_000, label: `reorder preserves the original record in ${groupName}` },
+      );
+    }
+
+    // 单条记录仍可拖入分组，目标组显示两层纸叠。
+    await simulateDragDrop(
+      `[data-drawer-card-id="${secondCardId}"]`,
+      `[data-drawer-group-name="AI 提示词"]`,
+    );
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-drawer-group-name="问题排查"]')) &&
+        document.querySelector('[data-drawer-group-name="AI 提示词"] [data-drawer-group-badge]')?.textContent.trim() === '2' &&
+        Boolean(document.querySelector('[data-drawer-group-name="AI 提示词"] .qb-drawer-stack-b1'))`),
+      { timeoutMs: 3_000, label: "moving one record preserves its former group and reveals the two-record stack" },
+    );
+
+    // 删除分组不删记录：组内 2 条全部退回抽屉「未分组」，并验证从「未分组」拖回上方「草稿」再拖回「未分组」
+    await review.evalJson(`document.querySelector('[data-drawer-group-name="AI 提示词"]').click()`);
+    await review.evalJson(`document.querySelector('button[aria-label="删除分组 AI 提示词"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('button[aria-label="确认删除分组 AI 提示词"]'))`),
+      { timeoutMs: 3_000, label: "delete group confirmation appears" },
+    );
+    await review.evalJson(`document.querySelector('button[aria-label="确认删除分组 AI 提示词"]').click()`);
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('[data-drawer-group-name="AI 提示词"]') &&
+        document.querySelector('[data-drawer-unfiled="true"]')?.getAttribute('data-selected') === 'true' &&
+        document.querySelectorAll('[data-drawer-card-id]').length >= 4`),
+      { timeoutMs: 3_000, label: "deleting group returns all records to drawer unfiled without losing any record" },
+    );
+    const draftCountBeforeCrossDrag = await review.evalJson(`Number(document.querySelector('[data-drawer-draft-badge="true"]')?.textContent.trim() || 0)`);
+    const crossDragCardId = await review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]'))
+      .find((el) => el.textContent.includes(${JSON.stringify(staleDraftText)}))?.getAttribute('data-drawer-card-id')`);
+    await simulateDragDrop(`[data-drawer-card-id="${crossDragCardId}"]`, `[data-drawer-draft="true"]`);
+    await waitFor(
+      () => review.evalJson(`Number(document.querySelector('[data-drawer-draft-badge="true"]')?.textContent.trim() || 0) === ${draftCountBeforeCrossDrag + 1}`),
+      { timeoutMs: 3_000, label: "dragging settled card from unfiled back to draft increments draft count" },
+    );
+    await review.evalJson(`document.querySelector('[data-drawer-draft="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((el) => el.textContent.includes(${JSON.stringify(staleDraftText)}) && el.getAttribute('data-unread') !== 'true')`),
+      { timeoutMs: 3_000, label: "revived draft appears in front-stage draft without false unread highlight" },
+    );
+    await simulateDragDrop(`[data-drawer-card-id="${crossDragCardId}"]`, `[data-drawer-unfiled="true"]`);
+    await waitFor(
+      () => review.evalJson(`Number(document.querySelector('[data-drawer-draft-badge="true"]')?.textContent.trim() || 0) === ${draftCountBeforeCrossDrag}`),
+      { timeoutMs: 3_000, label: "dragging card from draft to unfiled settles it into drawer" },
+    );
+    await review.evalJson(`document.querySelector('[data-drawer-unfiled="true"]').click()`);
+    console.log("[smoke] Drawer groups create/rename/move/placeholder-reorder/search-distribution/delete & cross-zone draft<->unfiled verified.");
+
+    // 废纸篓回归（详情扔进废纸篓 -> 按钮撤销 -> 拖拽左卡至右翼底部废纸篓通栏 -> Ctrl+Z 撤销 -> 渐隐 -> 右翼底栏同台进入废纸篓 -> 浮笺回看并捡回草稿 -> 点草稿切回）
     const verifyRestoredRecord = async (label) => {
-      await waitFor(() => review.evalJson(`document.body.innerText.includes(${JSON.stringify(deletedRecordText)})`), {
+      await waitFor(() => review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((el) => el.textContent.includes(${JSON.stringify(deletedRecordText)}))`), {
         timeoutMs: 3_000, label,
       });
-      await clickButtonByText(deletedRecordText);
-      await waitFor(isRestoredRecordVisible, { timeoutMs: 3_000, label: `${label} with its original status and note` });
+      await openDrawerCard(deletedRecordText);
+      await verifyDrawerDetailContent({ text: deletedRecordText, note: deletedRecordNote });
     };
-    const deleteRecord = async () => {
-      const clickedDelete = await review.evalJson(`(() => {
-        const btn = document.querySelector('button[aria-label="删除"]');
+    const trashRecordFromDetail = async () => {
+      const clickedTrash = await review.evalJson(`(() => {
+        const btn = document.querySelector('[data-drawer-detail-modal="true"] button[aria-label="扔进废纸篓"]');
         if (!btn) return false;
         btn.click();
         return true;
       })()`);
-      if (!clickedDelete) throw new Error("Delete icon button not found in records footer");
-      await sleep(180);
-      await clickButtonByText("确认删除", true);
+      if (!clickedTrash) throw new Error("Trash icon button not found in drawer detail footer");
+      await waitFor(
+        () => review.evalJson(`!document.querySelector('[data-drawer-detail-modal="true"]') &&
+          !document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
+          document.querySelector('[role="status"]')?.innerText === '已扔进废纸篓'`),
+        { timeoutMs: 3_000, label: "record moves to trash without modal and offers undo" },
+      );
+    };
+    const dragRecordToBottomTrash = async () => {
+      const cardId = await review.evalJson(`(() => {
+        const cards = Array.from(document.querySelectorAll('[data-drawer-card-id]'));
+        const hit = cards.find((el) => el.textContent.includes(${JSON.stringify(deletedRecordText)}));
+        return hit?.getAttribute('data-drawer-card-id') ?? null;
+      })()`);
+      if (!cardId) throw new Error("Target card not found for drag-to-trash verification");
+      await simulateDragDrop(`[data-drawer-card-id="${cardId}"]`, `[data-drawer-trash-btn="true"]`);
       await waitFor(
         () => review.evalJson(`!document.body.innerText.includes(${JSON.stringify(deletedRecordText)}) &&
-          document.querySelector('[role="status"]')?.innerText === '已删除该记录'`),
-        { timeoutMs: 3_000, label: "record disappears and offers undo" },
+          document.querySelector('[role="status"]')?.innerText === '已扔进废纸篓'`),
+        { timeoutMs: 3_000, label: "dragging card to bottom trash rail moves record to trash" },
       );
     };
     await verifyRestoredRecord("archived fixture");
-    await deleteRecord();
+    await trashRecordFromDetail();
     await clickButtonByText("撤销", true);
-    await verifyRestoredRecord("record restored by undo button");
-    await deleteRecord();
+    await verifyRestoredRecord("record restored from trash by undo button");
+    await closeDrawerModal();
+    await dragRecordToBottomTrash();
     await review.evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, cancelable: true }))`);
-    await verifyRestoredRecord("record restored by Ctrl+Z");
-    await deleteRecord();
-    await waitForUndoFade("已删除该记录");
-    await waitFor(
-      () => review.evalJson(`!document.querySelector('[role="status"]') &&
-        !document.body.innerText.includes(${JSON.stringify(deletedRecordText)})`),
-      { timeoutMs: 6_000, label: "five-second delete undo expires" },
+    await verifyRestoredRecord("record restored from drag-to-trash by Ctrl+Z");
+    await closeDrawerModal();
+    const trashGroupName = "废纸篓归属检索专用";
+    await createAndRenameGroup(trashGroupName);
+    await review.evalJson(`document.querySelector('[data-drawer-unfiled="true"]').click()`);
+    const trashTestCardId = await waitFor(
+      () => review.evalJson(`Array.from(document.querySelectorAll('[data-drawer-card-id]'))
+        .find((el) => el.textContent.includes(${JSON.stringify(deletedRecordText)}))?.getAttribute('data-drawer-card-id')`),
+      { timeoutMs: 3_000, label: "unfiled record is available to move into the trash test group" },
     );
-    console.log("[smoke] Delete undo verified through the button and Ctrl+Z. Both undo prompts fade out at expiry.");
+    const trashGroupSelector = `[data-drawer-group-name="${trashGroupName}"]`;
+    await simulateDragDrop(`[data-drawer-card-id="${trashTestCardId}"]`, trashGroupSelector);
+    await waitFor(
+      () => review.evalJson(`document.querySelector(${JSON.stringify(trashGroupSelector)} + ' [data-drawer-group-badge]')?.textContent.trim() === '1'`),
+      { timeoutMs: 3_000, label: "record belongs to a named group before moving to trash" },
+    );
+    await review.evalJson(`document.querySelector(${JSON.stringify(trashGroupSelector)}).click()`);
+    await verifyRestoredRecord("grouped record opens before moving to trash");
+    await trashRecordFromDetail();
+    await waitForUndoFade("已扔进废纸篓");
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('.qb-undo-toast') &&
+        !document.body.innerText.includes(${JSON.stringify(deletedRecordText)})`),
+      { timeoutMs: 6_000, label: "trash undo toast disappears after fading" },
+    );
+    // 从右翼底部废纸篓通栏同台进入废纸篓视图（右翼保留、废纸篓选中态为整栏轻脊），打开居中只读浮笺并捡回草稿
+    await review.evalJson(`document.querySelector('[data-drawer-trash-btn="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-drawer-workbench="true"]')) &&
+        Boolean(document.querySelector('[data-drawer-rail="true"]')) &&
+        Boolean(document.querySelector('[data-drawer-trash-btn="true"][data-selected="true"]')) &&
+        Boolean(document.querySelector('[data-drawer-trash-view="true"]')) &&
+        document.body.innerText.includes(${JSON.stringify(deletedRecordText)})`),
+      { timeoutMs: 3_000, label: "trashed record visible inside unified dual-wing trash view" },
+    );
+    await setSidebarSearch(trashGroupName);
+    await waitFor(
+      () => review.evalJson(`${sidebarSearch}?.value === ${JSON.stringify(trashGroupName)} &&
+        !document.querySelector('[data-trash-card-id]') && document.body.innerText.includes('没有匹配的废稿')`),
+      { timeoutMs: 3_000, label: "group name alone does not match its record in trash search" },
+    );
+    await setSidebarSearch(deletedRecordText);
+    await waitFor(
+      () => review.evalJson(`${sidebarSearch}?.value === ${JSON.stringify(deletedRecordText)} &&
+        document.querySelector('[data-trash-card-id]')?.textContent.includes(${JSON.stringify(deletedRecordText)})`),
+      { timeoutMs: 3_000, label: "record text still matches in trash search" },
+    );
+    await review.evalJson(`document.querySelector('button[aria-label="清空废纸篓搜索"]').click()`);
+    await review.evalJson(`(() => {
+      const card = Array.from(document.querySelectorAll('[data-trash-card-id]')).find((el) =>
+        el.textContent.includes(${JSON.stringify(deletedRecordText)}),
+      );
+      card?.click();
+    })()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-trash-detail-modal="true"]')) &&
+        document.querySelector('[data-trash-detail-modal="true"]').innerText.includes('捡回草稿')`),
+      { timeoutMs: 3_000, label: "trash centered read-only detail modal opens cleanly" },
+    );
+    await clickButtonByText("捡回草稿", true);
+    await waitFor(
+      () => review.evalJson(`!document.querySelector('[data-trash-detail-modal="true"]') &&
+        document.body.innerText.includes('废纸篓为空')`),
+      { timeoutMs: 3_000, label: "picking up draft empties trash and closes detail modal" },
+    );
+    await review.evalJson(`document.querySelector('[data-drawer-draft="true"]').click()`);
+    await waitFor(
+      () => review.evalJson(`Boolean(document.querySelector('[data-drawer-workbench="true"]')) &&
+        !document.querySelector('[data-drawer-trash-view="true"]') &&
+        document.querySelector('[data-drawer-draft="true"]')?.getAttribute('data-selected') === 'true' &&
+        Array.from(document.querySelectorAll('[data-drawer-card-id]')).some((el) => el.textContent.includes(${JSON.stringify(deletedRecordText)})) &&
+        Boolean(document.querySelector('.qb-search-box input'))`),
+      { timeoutMs: 3_000, label: "clicking Draft stack returns seamlessly from trash to front-stage drafts with restored record" },
+    );
+    console.log("[smoke] Trash flow (drag-to-trash, undo button, Ctrl+Z, unified view, detail modal & restore) verified cleanly.");
 
     // 验证设置浮层：打开不销毁底层阅读现场、Esc 优先关闭设置浮层
     await review.evalJson(`document.querySelector('button[aria-label="设置"]').click()`);
@@ -1378,7 +1947,7 @@ async function run() {
     for (const [navLabel, subtitle] of [
       ["常规与记录", "设置界面外观、快捷呼出、提醒时间以及隐私保护"],
       ["AI 与语音", "配置用于后台整理的 AI 模型、直接问 AI 网页以及语音输入"],
-      ["笔记导出", "设置「存为笔记」的本地保存位置与文件格式"],
+      ["笔记导出", "设置「导出」本地 Markdown 笔记的保存位置与文件格式"],
       ["快捷键", "常用按键速查，不切窗口就能快速记下和回看想法"],
       ["使用统计", "所有记录与统计仅保存在本机，绝不上传第三方"],
     ]) {
@@ -1505,17 +2074,16 @@ async function run() {
     const switchedTogether = await review.evalJson(`(async () => {
       const root = document.documentElement;
       const dialog = document.querySelector('[role="dialog"]');
-      const nav = document.querySelector('[aria-label="主视图切换"]');
       document.querySelector('button[data-theme-option="dark"]').click();
       for (let frame = 0; frame < 30; frame++) {
         await new Promise((resolve) => requestAnimationFrame(resolve));
         if (root.dataset.theme !== 'dark') continue;
-        return [root, dialog, dialog.querySelector('aside'), nav].map((node) => getComputedStyle(node).backgroundColor)
-          .join('|') === 'rgb(26, 27, 30)|rgb(26, 27, 30)|rgb(24, 25, 28)|rgb(37, 39, 44)';
+        return [root, dialog, dialog.querySelector('aside')].map((node) => getComputedStyle(node).backgroundColor)
+          .join('|') === 'rgb(26, 27, 30)|rgb(26, 27, 30)|rgb(24, 25, 28)';
       }
       return false;
     })()`);
-    if (!switchedTogether) throw new Error("The first dark frame should update the canvas, modal, sidebar and navigation together");
+    if (!switchedTogether) throw new Error("The first dark frame should update the canvas, modal and sidebar together");
     await waitFor(
       () => review.evalJson(`document.documentElement.dataset.theme === 'dark'
         && !document.querySelector('[aria-label="未保存的设置更改"]')`),
@@ -1582,15 +2150,7 @@ async function run() {
   } finally {
     for (const s of sessions) s.close();
     compositorFixture?.kill();
-    if (child?.pid) {
-      try {
-        execFileSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
-          stdio: "ignore",
-        });
-      } catch {
-        // process may already have exited
-      }
-    }
+    stopApp();
     await sleep(300);
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });

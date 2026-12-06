@@ -33,6 +33,32 @@ pub(crate) fn classify_input_mode(raw_input: &str) -> &'static str {
 pub(crate) const MAX_AI_TOPIC_TAGS: usize = 4;
 pub(crate) const MAX_USER_TOPIC_TAGS: usize = 8;
 const MAX_TOPIC_TAG_CHARS: usize = 20;
+pub(crate) const MAX_DRAWER_GROUP_NAME_CHARS: usize = 32;
+pub(crate) const DRAWER_GROUP_PALETTES: [&str; 5] = ["amber", "slate", "sage", "ivory", "rose"];
+
+/// 规范化抽屉分组色系，非法值回落 `amber`。
+pub(crate) fn normalize_drawer_group_palette(raw: Option<&str>) -> &'static str {
+    let Some(candidate) = raw.map(str::trim) else {
+        return DRAWER_GROUP_PALETTES[0];
+    };
+    DRAWER_GROUP_PALETTES
+        .iter()
+        .copied()
+        .find(|palette| palette.eq_ignore_ascii_case(candidate))
+        .unwrap_or(DRAWER_GROUP_PALETTES[0])
+}
+
+/// 清洗抽屉分组名称：去首尾空白，非空且限长 32 字符。
+pub(crate) fn normalize_drawer_group_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("分组名称不能为空");
+    }
+    if trimmed.chars().count() > MAX_DRAWER_GROUP_NAME_CHARS {
+        return Err("分组名称最多 32 个字符");
+    }
+    Ok(trimmed.to_string())
+}
 
 /// 清洗并归一化标签列表：去空白、去前导 `#`/`＃` 与末尾逗号、按大小写不敏感去重并限长限数。
 pub(crate) fn normalize_topic_tags<I, S>(tags: I, max_count: usize) -> Vec<String>
@@ -175,6 +201,7 @@ pub struct AnalysisOutput {
 pub struct ReviewCardItem {
     pub id: i64,
     pub uuid: String,
+    pub status: String,
     pub raw_input: String,
     pub user_note: Option<String>,
     pub context_source: String,
@@ -184,8 +211,11 @@ pub struct ReviewCardItem {
     pub source_title: String,
     pub source_anchor: Option<String>,
     pub created_at: i64,
+    pub touched_at: i64,
     pub analyzed_at: Option<i64>,
     pub reviewed_at: Option<i64>,
+    pub exported_at: Option<i64>,
+    pub exported_path: Option<String>,
     pub restored_question: String,
     pub hook_sentence: String,
     pub core_insights: Vec<String>,
@@ -196,11 +226,23 @@ pub struct ReviewCardItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DrawerGroupItem {
+    pub id: i64,
+    pub name: String,
+    pub palette: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BeaconRecordItem {
     pub id: i64,
     pub uuid: String,
     pub status: String,
     pub discard_reason: Option<String>,
+    pub drawer_group_id: Option<i64>,
     pub raw_input: String,
     pub user_note: Option<String>,
     pub context_source: String,
@@ -210,8 +252,12 @@ pub struct BeaconRecordItem {
     pub source_title: String,
     pub source_anchor: Option<String>,
     pub created_at: i64,
+    pub touched_at: i64,
     pub analyzed_at: Option<i64>,
     pub reviewed_at: Option<i64>,
+    pub exported_at: Option<i64>,
+    pub exported_path: Option<String>,
+    pub trashed_at: Option<i64>,
     pub restored_question: Option<String>,
     pub hook_sentence: Option<String>,
     pub core_insights: Vec<String>,

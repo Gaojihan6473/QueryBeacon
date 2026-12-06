@@ -43,12 +43,12 @@ const REVEAL_MODES: { value: RevealMode; label: string; hint: string }[] = [
   {
     value: "fixedWindow",
     label: "固定时段",
-    hint: "平时安静不打扰，只在下面设定的时间段亮灯提醒",
+    hint: "仅在设定时段亮灯",
   },
   {
     value: "afterCapture",
     label: "延迟提醒",
-    hint: "记下后等待几小时再汇总亮灯，不打断当下工作",
+    hint: "从保存记录时计时，到期后提醒可回看的草稿",
   },
   {
     value: "immediate",
@@ -74,12 +74,12 @@ const AI_GENERATE_MODES: { value: AiGenerateMode; label: string; hint: string }[
   {
     value: "auto",
     label: "自动整理",
-    hint: "记下后自动在后台梳理要点；遇到简单备忘会自动精简，不硬写长篇分析。",
+    hint: "保存后由 AI 生成线索，简单备忘只提炼要点。",
   },
   {
     value: "manual",
     label: "手动整理",
-    hint: "平时不自动调用 AI，回看时点击「生成线索」才会触发整理。",
+    hint: "点击「生成线索」时启动 AI 整理。",
   },
 ];
 
@@ -128,15 +128,15 @@ const SHORTCUT_GROUPS: { title: string; desc: string; items: ShortcutEntry[] }[]
     ],
   },
   {
-    title: "回看与批阅",
-    desc: "快速浏览、整理与撤销",
+    title: "主工作台",
+    desc: "随手写草稿、搜索、浏览与撤销",
     items: [
-      { label: "展开或收起 AI 线索", keys: ["Space"] },
-      { label: "切换上 / 下一条", keys: ["↑", "↓"], joiner: "" },
-      { label: "收起或展开左侧列表", keys: ["["] },
-      { label: "标记 AI 理解有误", hint: "并移至已阅", keys: ["R"] },
-      { label: "撤销上一次操作", hint: "批阅或删除", keys: ["Ctrl", "Z"], joiner: "+" },
-      { label: "关闭当前窗口", keys: ["Esc"] },
+      { label: "写一张新草稿", keys: ["N"] },
+      { label: "快速聚焦搜索框", keys: ["Ctrl", "K"], joiner: "+" },
+      { label: "展开或收起 AI 线索", hint: "详情浮笺内", keys: ["Space"] },
+      { label: "切换上 / 下一条", hint: "详情浮笺内", keys: ["←", "→"], joiner: "" },
+      { label: "撤销扔进废纸篓", keys: ["Ctrl", "Z"], joiner: "+" },
+      { label: "关闭浮笺或窗口", keys: ["Esc"] },
     ],
   },
 ];
@@ -177,7 +177,7 @@ const SECTION_META: Record<
   },
   export: {
     title: "笔记导出",
-    desc: "设置「存为笔记」的本地保存位置与文件格式",
+    desc: "设置「导出」本地 Markdown 笔记的保存位置与文件格式",
   },
   shortcuts: {
     title: "快捷键",
@@ -592,7 +592,7 @@ export function SettingsTabView({
 
           <SettingGridRow
             title="提醒时间"
-            desc="决定屏幕右侧小块何时亮灯提醒待批阅"
+            desc="决定新草稿进入后右侧小块何时亮微光（点开查看具体草稿后自动熄灯）"
             align="ctrl"
           >
             <div className="space-y-3">
@@ -880,7 +880,7 @@ export function SettingsTabView({
                     localEndpoint
                       ? "本地模型通常无需填写 API Key"
                       : apiKeyStatus.configured
-                        ? `密钥已保存（尾号 ${apiKeyStatus.maskedTail ?? "****"}），不修改请留空`
+                        ? "输入新密钥以替换"
                         : "粘贴你的 API Key（如 sk-...）"
                   }
                   className="qb-ctrl min-w-0 flex-1 px-3 select-text"
@@ -927,7 +927,7 @@ export function SettingsTabView({
                     {localEndpoint
                       ? "当前使用本地接口（免密钥）"
                       : apiKeyStatus.configured
-                        ? "密钥已保存"
+                        ? `密钥已保存（尾号 ${apiKeyStatus.maskedTail ?? "****"}）`
                         : "未配置密钥（配置并保存后自动整理）"}
                   </span>
                   {apiKeyStatus.configured && (
@@ -1273,7 +1273,7 @@ export function SettingsTabView({
         <>
           <SettingGridRow
             title="保存位置"
-            desc="点「存为笔记」后写入此文件夹，可直接选 Obsidian 笔记库"
+            desc="点「导出」后写入此文件夹，可直接选 Obsidian 笔记库"
             align="ctrl"
           >
             <div className="flex items-center gap-2">
@@ -1407,7 +1407,7 @@ export function SettingsTabView({
             </div>
             <div className="px-4" style={{ borderRight: "1px solid var(--border-hairline)" }}>
               <div className="text-[11.5px]" style={{ color: "var(--text-settings-muted)" }}>
-                已存笔记
+                已导出笔记
               </div>
               <div
                 className="qb-mono mt-1 text-[24px] font-semibold leading-none"
@@ -1418,7 +1418,7 @@ export function SettingsTabView({
             </div>
             <div className="pl-4">
               <div className="text-[11.5px]" style={{ color: "var(--text-settings-muted)" }}>
-                已阅归档
+                已收抽屉
               </div>
               <div className="qb-mono mt-1 text-[24px] font-semibold leading-none">
                 {telemetry.archivedCount}
@@ -1440,7 +1440,7 @@ export function SettingsTabView({
               </div>
               <div>
                 <div className="text-[11.5px]" style={{ color: "var(--text-settings-muted)" }}>
-                  待批阅
+                  桌上草稿
                 </div>
                 <div
                   className="qb-mono mt-1 text-[15px] font-semibold"
@@ -1580,7 +1580,7 @@ export function SettingsTabView({
                 </div>
                 <div>
                   <div className="text-[11px]" style={{ color: "var(--text-settings-muted)" }}>
-                    存为笔记比例
+                    导出笔记比例
                   </div>
                   <div
                     className="qb-mono mt-0.5 text-[14px] font-semibold"

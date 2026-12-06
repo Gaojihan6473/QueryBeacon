@@ -49,20 +49,22 @@ fn compute_edge_state_at(
     now: DateTime<Local>,
 ) -> EdgeStatePayload {
     let mode = settings.effective_reveal_mode();
-    let (total_ready, ready_count, gate_open) = if mode == RevealMode::AfterCapture {
+    let (total_unseen, ready_count, gate_open) = if mode == RevealMode::AfterCapture {
         let delay_ms = i64::from(settings.reveal_delay_hours) * 3_600_000;
         let cutoff_ms = now.timestamp_millis() - delay_ms;
-        let (total, due) = db.count_ready_beacons_by_age(cutoff_ms).unwrap_or((0, 0));
+        let (total, due) = db
+            .count_unseen_ready_beacons_by_age(cutoff_ms)
+            .unwrap_or((0, 0));
         (total, due, due > 0)
     } else {
-        let total = db.count_ready_beacons().unwrap_or(0);
+        let total = db.count_unseen_ready_beacons().unwrap_or(0);
         let now_minutes = now.hour() * 60 + now.minute();
         let open = mode == RevealMode::Immediate
             || is_within_reveal_windows(now_minutes, &settings.reveal_windows);
         (total, total, open)
     };
 
-    let visual_state = if total_ready == 0 {
+    let visual_state = if total_unseen == 0 {
         EdgeVisualState::Idle
     } else if gate_open {
         EdgeVisualState::Revealed
@@ -159,10 +161,54 @@ mod tests {
         assert_eq!(at_deadline.visual_state, EdgeVisualState::Revealed);
         assert_eq!(at_deadline.ready_count, 1);
 
-        db.mark_exported(first).expect("export card");
+        db.mark_exported(first, None).expect("export card");
         let after = compute_edge_state_at(&db, &settings, deadline);
         assert_eq!(after.visual_state, EdgeVisualState::Idle);
         assert_eq!(after.ready_count, 0);
+    }
+
+    #[test]
+    fn viewing_or_grouping_draft_silences_edge_per_record() {
+        let db = Database::open_in_memory(String::new()).expect("open database");
+        let ctx = CaptureSessionContext::default();
+        let first = db
+            .insert_beacon("first draft", &ctx, "ready")
+            .expect("first draft");
+        let second = db
+            .insert_beacon("second draft", &ctx, "ready")
+            .expect("second draft");
+        let settings = AppSettings {
+            reveal_mode: Some(RevealMode::Immediate),
+            ..AppSettings::with_default_export_dir(String::new())
+        };
+
+        let lit = compute_edge_state_at(&db, &settings, Local::now());
+        assert_eq!(lit.visual_state, EdgeVisualState::Revealed);
+        assert_eq!(lit.ready_count, 2);
+
+        // 点开第一条草稿查看后，仅减少 1 条未读，剩余未读草稿继续亮灯
+        assert!(db.mark_beacon_viewed(first).expect("mark first viewed"));
+        assert!(!db.mark_beacon_viewed(first).expect("idempotent mark"));
+        let partial = compute_edge_state_at(&db, &settings, Local::now());
+        assert_eq!(partial.visual_state, EdgeVisualState::Revealed);
+        assert_eq!(partial.ready_count, 1);
+
+        // 将第二条直接拖进分组后，所有未读草稿清空，立刻熄灯
+        let group = db
+            .create_drawer_group("产品设计", Some("slate"), &[second])
+            .expect("group second");
+        assert_eq!(group.name, "产品设计");
+        let silent = compute_edge_state_at(&db, &settings, Local::now());
+        assert_eq!(silent.visual_state, EdgeVisualState::Idle);
+        assert_eq!(silent.ready_count, 0);
+
+        // 再捕获一条新草稿后重新亮起微光
+        let _third = db
+            .insert_beacon("third draft", &ctx, "ready")
+            .expect("third draft");
+        let relit = compute_edge_state_at(&db, &settings, Local::now());
+        assert_eq!(relit.visual_state, EdgeVisualState::Revealed);
+        assert_eq!(relit.ready_count, 1);
     }
 
     #[test]

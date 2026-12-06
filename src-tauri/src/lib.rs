@@ -299,8 +299,7 @@ fn edge_toggle_menu_label(hidden: bool) -> &'static str {
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_review = MenuItem::with_id(app, "open_review", "待批阅", true, None::<&str>)?;
-    let open_records = MenuItem::with_id(app, "open_records", "全部记录", true, None::<&str>)?;
+    let open_main = MenuItem::with_id(app, "open_main", "打开主面板", true, None::<&str>)?;
     let open_settings = MenuItem::with_id(app, "open_settings", "设置", true, None::<&str>)?;
     let initial_hidden = edge_probe::EDGE_HIDDEN.load(Ordering::Acquire);
     let toggle_edge_hidden = MenuItem::with_id(
@@ -317,8 +316,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
         &[
-            &open_review,
-            &open_records,
+            &open_main,
             &open_settings,
             &toggle_edge_hidden,
             &toggle_pause,
@@ -335,10 +333,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .tooltip("QueryBeacon 认知信标")
         .on_menu_event(move |app, event| match event.id().as_ref() {
-            "open_review" => {
-                commands::open_or_focus_review(app, ReviewTab::Review);
-            }
-            "open_records" => {
+            "open_main" => {
                 commands::open_or_focus_review(app, ReviewTab::Records);
             }
             "open_settings" => {
@@ -376,18 +371,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                let ready = app
-                    .state::<AppState>()
-                    .db
-                    .count_ready_beacons()
-                    .unwrap_or(0);
-                let target_tab = if ready > 0 {
-                    ReviewTab::Review
-                } else {
-                    ReviewTab::Records
-                };
-                commands::open_or_focus_review(app, target_tab);
+                commands::open_or_focus_review(tray.app_handle(), ReviewTab::Records);
             }
         })
         .build(app)?;
@@ -636,7 +620,11 @@ pub fn run() {
                 Arc::clone(&state.queue_notify),
             );
             reveal_gate::spawn_reveal_gate_scheduler(handle.clone(), Arc::clone(db));
-            engine::metabolism::spawn_metabolism_scheduler(handle.clone(), Arc::clone(db));
+            engine::metabolism::spawn_metabolism_scheduler(
+                handle.clone(),
+                Arc::clone(db),
+                state.data_dir.clone(),
+            );
 
             // 键盘双击触发通道
             let (hk_tx, hk_rx) = mpsc::sync_channel::<()>(4);
@@ -725,6 +713,22 @@ pub fn run() {
             commands::trigger_capture_test,
             commands::list_ready_beacons,
             commands::list_all_records,
+            commands::list_trashed_records,
+            commands::list_drawer_groups,
+            commands::get_drawer_unfiled_sort_order,
+            commands::create_drawer_group,
+            commands::rename_drawer_group,
+            commands::delete_drawer_group,
+            commands::move_beacon_to_group,
+            commands::move_beacon_to_draft,
+            commands::reorder_drawer_groups,
+            commands::mark_beacon_viewed,
+            commands::create_blank_draft,
+            commands::trash_beacon,
+            commands::undo_trash_beacon,
+            commands::restore_from_trash,
+            commands::permanently_delete_beacon,
+            commands::empty_trash,
             commands::save_user_note,
             commands::save_beacon_text,
             commands::save_beacon_tags,

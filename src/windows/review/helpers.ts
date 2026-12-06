@@ -1,4 +1,9 @@
-import type { BeaconRecordItem, BeaconStatus } from "../../shared/types";
+import type {
+  BeaconRecordItem,
+  BeaconStatus,
+  DrawerGroupItem,
+  DrawerGroupPalette,
+} from "../../shared/types";
 
 export function formatContextTime(unixMs: number): string {
   const dt = new Date(unixMs);
@@ -26,6 +31,33 @@ export function formatShortTime(unixMs: number): string {
   return `${dt.getMonth() + 1}/${dt.getDate()} ${hh}:${mm}`;
 }
 
+/** 抽屉卡片底脚简短日期：当天显时分，当年省去精确分钟，跨年带年份 */
+export function formatCompactDate(unixMs: number): string {
+  const dt = new Date(unixMs);
+  const now = new Date();
+  if (dt.toDateString() === now.toDateString()) {
+    const hh = String(dt.getHours()).padStart(2, "0");
+    const mm = String(dt.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+  if (dt.getFullYear() === now.getFullYear()) {
+    return `${dt.getMonth() + 1}/${dt.getDate()}`;
+  }
+  return `${dt.getFullYear()}/${dt.getMonth() + 1}/${dt.getDate()}`;
+}
+
+/** 抽屉卡片批注轻回声：压缩换行与轻度 Markdown 语法标记，保留纯文字语义 */
+export function formatNoteCardPreview(note: string | null | undefined): string {
+  if (!note) return "";
+  return note
+    .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[^\n]*\n?|```/g, " "))
+    .replace(/^[ \t]*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+|>\s+)/gm, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_~`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function formatClockTime(unixMs: number): string {
   const dt = new Date(unixMs);
   const hh = String(dt.getHours()).padStart(2, "0");
@@ -48,8 +80,8 @@ export function formatDateGroupLabel(unixMs: number): string {
   yesterday.setDate(now.getDate() - 1);
   const monthDay = `${dt.getMonth() + 1}月${dt.getDate()}日`;
 
-  if (dt.toDateString() === now.toDateString()) return `今天 · ${monthDay}`;
-  if (dt.toDateString() === yesterday.toDateString()) return `昨天 · ${monthDay}`;
+  if (dt.toDateString() === now.toDateString()) return "今天";
+  if (dt.toDateString() === yesterday.toDateString()) return "昨天";
   if (dt.getFullYear() === now.getFullYear()) return monthDay;
   return `${dt.getFullYear()}年${monthDay}`;
 }
@@ -193,21 +225,21 @@ export const STATUS_META: Record<BeaconStatus, StatusMeta> = {
     hint: "后台正在帮你梳理切入点和参考线索",
   },
   ready: {
-    label: "待批阅",
+    label: "草稿",
     dot: "var(--status-ready-dot)",
     color: "var(--status-ready-fg)",
     bg: "var(--status-ready-bg)",
     border: "var(--status-ready-border)",
-    hint: "已整理好，可以存为笔记或标为已阅。暂时没想透的记录可留在待批阅，14 天后自动归档。",
+    hint: "正在桌上草稿中；随时可继续编辑或收进抽屉，连续 14 天未编辑自动滑进抽屉",
   },
   expired: {
-    label: "已自动归档",
+    label: "已收进抽屉",
     dot: "var(--status-archived-dot)",
     color: "var(--status-archived-fg)",
     bg: "var(--status-archived-bg)",
     border: "var(--status-archived-border)",
     hollowDot: true,
-    hint: "超过 14 天未处理已自动收好，不占待批阅位置；随时可恢复",
+    hint: "超过 14 天未翻动，已静默滑进抽屉；随时可移回草稿",
   },
   failed: {
     label: "整理失败",
@@ -218,21 +250,21 @@ export const STATUS_META: Record<BeaconStatus, StatusMeta> = {
     hint: "请求失败，检查 AI 模型配置后可一键重试",
   },
   exported: {
-    label: "已存笔记",
+    label: "已导出",
     dot: "var(--status-exported-dot)",
     color: "var(--status-exported-fg)",
     bg: "var(--status-exported-bg)",
     border: "var(--status-exported-border)",
-    hint: "已写入本地 Markdown 笔记",
+    hint: "已导出到本地 Markdown 笔记并收进抽屉",
   },
   archived: {
-    label: "已阅",
+    label: "已收进抽屉",
     dot: "var(--status-archived-dot)",
     color: "var(--status-archived-fg)",
     bg: "var(--status-archived-bg)",
     border: "var(--status-archived-border)",
     hollowDot: true,
-    hint: "已完成批阅，随时可恢复到待批阅",
+    hint: "已收进抽屉，随时可移回草稿",
   },
   escalated: {
     label: "已问 AI",
@@ -242,7 +274,23 @@ export const STATUS_META: Record<BeaconStatus, StatusMeta> = {
     border: "var(--status-escalated-border)",
     hint: "已携带上下文直接转去问 AI",
   },
+  trashed: {
+    label: "废纸篓",
+    dot: "var(--status-failed-dot)",
+    color: "var(--status-failed-fg)",
+    bg: "var(--status-failed-bg)",
+    border: "var(--status-failed-border)",
+    hollowDot: true,
+    hint: "已在废纸篓中，30 天内随时可捡回草稿",
+  },
 };
+
+export function getTrashRemainingDays(trashedAt?: number | null): number {
+  const base = trashedAt ?? Date.now();
+  const elapsedMs = Math.max(0, Date.now() - base);
+  const remainingMs = Math.max(0, 30 * 24 * 60 * 60 * 1000 - elapsedMs);
+  return Math.max(1, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+}
 
 export function isLocalLlmUrl(baseUrl: string): boolean {
   const lower = baseUrl.trim().toLowerCase();
@@ -419,7 +467,7 @@ export function getEscapeTargetName(escapeTargetUrl?: string | null): string {
   return matched ? matched.name : "AI";
 }
 
-export type MarkdownExportableRecord = Pick<
+type RecordMarkdownCopySource = Pick<
   BeaconRecordItem,
   | "rawInput"
   | "userNote"
@@ -429,16 +477,11 @@ export type MarkdownExportableRecord = Pick<
   | "sourceTitle"
   | "sourceAnchor"
   | "createdAt"
-  | "restoredQuestion"
-  | "hookSentence"
-  | "coreInsights"
-  | "modules"
 >;
 
-export function formatRecordAsMarkdown(rec: MarkdownExportableRecord): string {
+export function formatRecordForMarkdownCopy(rec: RecordMarkdownCopySource): string {
   const hasImage = Boolean(rec.imagePath);
-  const title = getPrimaryQuestionTitle(rec.rawInput, rec.restoredQuestion, rec.contextText, hasImage);
-  const subQuestion = getAiSubQuestion(rec.rawInput, rec.restoredQuestion);
+  const title = getPrimaryQuestionTitle(rec.rawInput, null, rec.contextText, hasImage);
   const flagBadge = getFlagBadgeLabel(rec.rawInput, rec.contextText, hasImage);
   const lines: string[] = [`# ${title}`, "", "## 我的想法与现场", ""];
 
@@ -459,26 +502,6 @@ export function formatRecordAsMarkdown(rec: MarkdownExportableRecord): string {
 
   const trimmedNote = rec.userNote?.trim();
   lines.push("", "## 我的判断与补记", "", trimmedNote ? trimmedNote : "- ");
-
-  if (rec.hookSentence || rec.modules.length > 0 || subQuestion) {
-    lines.push("", "## AI 辅助线索（仅供参考）", "");
-    if (subQuestion) {
-      lines.push(`> AI 切入点：${subQuestion}`, "");
-    }
-    if (rec.hookSentence) {
-      lines.push(`**${rec.hookSentence}**`, "");
-      for (const item of rec.coreInsights) {
-        lines.push(`- ${item}`);
-      }
-      lines.push("");
-    }
-    if (rec.modules.length > 0) {
-      lines.push("### 多视角参考", "");
-      for (const m of rec.modules) {
-        lines.push(`#### ${m.label}`, "", m.content, "");
-      }
-    }
-  }
 
   return lines.join("\n").trim();
 }
@@ -508,9 +531,112 @@ export function normalizeTagInput(raw: string): string {
   return cleaned;
 }
 
+export function isDraftStatus(status: BeaconStatus): boolean {
+  return (
+    status === "queued" ||
+    status === "processing" ||
+    status === "ready" ||
+    status === "failed"
+  );
+}
+
+/** 位于「草稿」组（未编组）且尚未被用户点开浏览的新捕获记录 */
+export function isUnreadDraftRecord(
+  rec: Pick<BeaconRecordItem, "status" | "drawerGroupId" | "reviewedAt">,
+): boolean {
+  return rec.drawerGroupId === null && rec.reviewedAt === null && isDraftStatus(rec.status);
+}
+
+export interface SearchableRecordLike {
+  rawInput: string;
+  userNote?: string | null;
+  contextText?: string | null;
+  restoredQuestion?: string | null;
+  hookSentence?: string | null;
+  sourceTitle: string;
+  sourceApp: string;
+  topicTags: readonly string[];
+}
+
+export interface CrossSpaceSearchTransfer {
+  query: string;
+  tags: string[];
+  recordId?: number;
+}
+
+export const DRAWER_PALETTE_ORDER: readonly DrawerGroupPalette[] = [
+  "amber",
+  "slate",
+  "sage",
+  "ivory",
+  "rose",
+];
+
+export function getNextDrawerPalette(
+  groups: readonly Pick<DrawerGroupItem, "palette">[],
+): DrawerGroupPalette {
+  return DRAWER_PALETTE_ORDER[groups.length % DRAWER_PALETTE_ORDER.length];
+}
+
+export function tokenizeSearchQuery(query: string): string[] {
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const part of query.trim().split(/\s+/)) {
+    const cleaned = part.trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tokens.push(cleaned);
+  }
+  return tokens;
+}
+
+export function matchesSearchFilter(
+  rec: SearchableRecordLike,
+  query: string,
+  selectedTags: readonly string[],
+): boolean {
+  const requiredTags = selectedTags.map((t) => t.trim().toLowerCase()).filter(Boolean);
+  if (requiredTags.length > 0) {
+    const recordTagsLower = new Set(rec.topicTags.map((t) => t.trim().toLowerCase()));
+    if (!requiredTags.every((t) => recordTagsLower.has(t))) return false;
+  }
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return true;
+  const haystack = [
+    rec.rawInput,
+    rec.userNote ?? "",
+    rec.contextText ?? "",
+    rec.restoredQuestion ?? "",
+    rec.hookSentence ?? "",
+    rec.sourceTitle,
+    rec.sourceApp,
+    rec.topicTags.join(" "),
+  ]
+    .join(" ")
+    .toLowerCase();
+  return tokens.every((token) => haystack.includes(token.toLowerCase()));
+}
+
+/** 抽屉卡片悬停一键复制：原文 + 选区（不含整篇 Markdown 模板，适合随手粘贴复用） */
+export function formatCardQuickCopy(rec: Pick<BeaconRecordItem, "rawInput" | "restoredQuestion" | "contextText" | "imagePath">): string {
+  const primary = getPrimaryQuestionTitle(
+    rec.rawInput,
+    rec.restoredQuestion,
+    rec.contextText,
+    Boolean(rec.imagePath),
+  );
+  const ctx = rec.contextText?.trim();
+  if (ctx && ctx !== primary) {
+    return `${primary}\n\n> ${ctx.replace(/\n/g, "\n> ")}`;
+  }
+  return primary;
+}
+
 export function computeTagStats(
   records: readonly { topicTags: readonly string[] }[],
-): { all: TagStat[]; frequent: TagStat[]; single: TagStat[] } {
+): TagStat[] {
   const map = new Map<string, TagStat>();
   for (const rec of records) {
     const seenInRecord = new Set<string>();
@@ -528,12 +654,7 @@ export function computeTagStats(
       }
     }
   }
-  const all = Array.from(map.values()).sort(
+  return Array.from(map.values()).sort(
     (a, b) => b.count - a.count || a.tag.localeCompare(b.tag, "zh-CN"),
   );
-  return {
-    all,
-    frequent: all.filter((item) => item.count >= 2),
-    single: all.filter((item) => item.count === 1),
-  };
 }

@@ -4,9 +4,9 @@ use crate::export::markdown::{MarkdownExporter, NoteExporter};
 use crate::llm::client::{is_local_endpoint, LlmClient, LlmError};
 use crate::models::{
     AiGenerateMode, ApiKeyStatus, AppSettings, BeaconRecordItem, CaptureDragState,
-    CaptureImagePreview, CaptureSessionContext, ContextSource, DiscardReason, EdgeStatePayload,
-    EscapeResult, ExportResult, LlmTestResult, ReviewCardItem, ReviewTab, TelemetrySummary,
-    ThemeMode, VoiceCredentialStatus,
+    CaptureImagePreview, CaptureSessionContext, ContextSource, DiscardReason, DrawerGroupItem,
+    EdgeStatePayload, EscapeResult, ExportResult, LlmTestResult, ReviewCardItem, ReviewTab,
+    TelemetrySummary, ThemeMode, VoiceCredentialStatus,
 };
 use crate::os::context::screenshot::{self, CaptureScreenshotState};
 use crate::os::edge_probe::{self, CAPTURE_OPEN, EDGE_DRAGGING};
@@ -775,6 +775,7 @@ pub fn open_or_focus_review(app: &AppHandle, tab: ReviewTab) {
             .resizable(true)
             .maximizable(true)
             .minimizable(true)
+            .disable_drag_drop_handler()
             .center()
             .build()
         {
@@ -935,8 +936,239 @@ pub fn reanalyze_beacon_with_hint(
 }
 
 #[tauri::command]
+pub fn mark_beacon_viewed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+) -> Result<bool, String> {
+    let changed = state
+        .db
+        .mark_beacon_viewed(beacon_id)
+        .map_err(|e| e.to_string())?;
+    if changed {
+        reveal_gate::evaluate_and_emit(&app, &state.db);
+        let _ = app.emit("beacon:data-changed", ());
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn create_blank_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    raw_input: String,
+    user_note: Option<String>,
+) -> Result<ReviewCardItem, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("草稿正文不能为空".into());
+    }
+    let uuid = Uuid::new_v4().to_string();
+    let id = state
+        .db
+        .create_blank_draft(&uuid, trimmed, user_note.as_deref())
+        .map_err(|e| e.to_string())?;
+    let card = state
+        .db
+        .get_ready_card_by_id(id)
+        .map_err(|e| e.to_string())?;
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(card)
+}
+
+#[tauri::command]
 pub fn list_all_records(state: State<'_, AppState>) -> Result<Vec<BeaconRecordItem>, String> {
     state.db.list_all_records().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_trashed_records(state: State<'_, AppState>) -> Result<Vec<BeaconRecordItem>, String> {
+    state.db.list_trashed_records().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_drawer_groups(state: State<'_, AppState>) -> Result<Vec<DrawerGroupItem>, String> {
+    state.db.list_drawer_groups().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_drawer_unfiled_sort_order(state: State<'_, AppState>) -> Result<Option<i64>, String> {
+    state
+        .db
+        .get_drawer_unfiled_sort_order()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_drawer_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    palette: Option<String>,
+    beacon_ids: Vec<i64>,
+) -> Result<DrawerGroupItem, String> {
+    let created = state
+        .db
+        .create_drawer_group(&name, palette.as_deref(), &beacon_ids)
+        .map_err(|e| e.to_string())?;
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn rename_drawer_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: i64,
+    name: String,
+) -> Result<DrawerGroupItem, String> {
+    let updated = state
+        .db
+        .rename_drawer_group(group_id, &name)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn delete_drawer_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: i64,
+) -> Result<(), String> {
+    state
+        .db
+        .delete_drawer_group(group_id)
+        .map_err(|e| e.to_string())?;
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn move_beacon_to_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+    group_id: Option<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .move_beacon_to_group(beacon_id, group_id)
+        .map_err(|e| e.to_string())?;
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn move_beacon_to_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+) -> Result<(), String> {
+    state
+        .db
+        .move_beacon_to_draft(beacon_id)
+        .map_err(|e| e.to_string())?;
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_drawer_groups(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_ids: Vec<Option<i64>>,
+) -> Result<(), String> {
+    state
+        .db
+        .reorder_drawer_groups(&group_ids)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trash_beacon(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+) -> Result<(), String> {
+    state
+        .db
+        .trash_beacon(beacon_id)
+        .map_err(|e| e.to_string())?;
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn undo_trash_beacon(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+) -> Result<(), String> {
+    let queued = state
+        .db
+        .undo_trash_beacon(beacon_id)
+        .map_err(|e| e.to_string())?;
+    if queued {
+        state.queue_notify.notify_one();
+    }
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn restore_from_trash(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+) -> Result<(), String> {
+    state
+        .db
+        .restore_from_trash(beacon_id)
+        .map_err(|e| e.to_string())?;
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn permanently_delete_beacon(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beacon_id: i64,
+) -> Result<(), String> {
+    if let Some(rel) = state
+        .db
+        .permanently_delete_beacon(beacon_id)
+        .map_err(|e| e.to_string())?
+    {
+        attachments::remove_attachment_quietly(&state.data_dir, &rel);
+    }
+    reveal_gate::evaluate_and_emit(&app, &state.db);
+    let _ = app.emit("beacon:data-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn empty_trash(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    let (removed, image_paths) = state.db.empty_trash().map_err(|e| e.to_string())?;
+    for rel in image_paths {
+        attachments::remove_attachment_quietly(&state.data_dir, &rel);
+    }
+    if removed > 0 {
+        reveal_gate::evaluate_and_emit(&app, &state.db);
+        let _ = app.emit("beacon:data-changed", ());
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -959,10 +1191,11 @@ pub fn review_export_beacon(
             settings.export_mode,
         )
         .map_err(|e| e.to_string())?;
+    let file_path_str = file_path.to_string_lossy().into_owned();
 
     state
         .db
-        .mark_exported(beacon_id)
+        .mark_exported(beacon_id, Some(&file_path_str))
         .map_err(|e| e.to_string())?;
     let _ = state
         .db
@@ -971,7 +1204,7 @@ pub fn review_export_beacon(
     let _ = app.emit("beacon:data-changed", ());
 
     Ok(ExportResult {
-        file_path: file_path.to_string_lossy().into_owned(),
+        file_path: file_path_str,
     })
 }
 

@@ -35,7 +35,8 @@ export type BeaconStatus =
   | "failed"
   | "escalated"
   | "exported"
-  | "archived";
+  | "archived"
+  | "trashed";
 
 export type PerspectiveKind =
   | "extend"
@@ -57,6 +58,7 @@ export interface PerspectiveModule {
 export interface ReviewCardItem {
   id: number;
   uuid: string;
+  status: BeaconStatus;
   rawInput: string;
   userNote: string | null;
   contextSource: string;
@@ -66,8 +68,11 @@ export interface ReviewCardItem {
   sourceTitle: string;
   sourceAnchor: string | null;
   createdAt: number;
+  touchedAt: number;
   analyzedAt: number | null;
   reviewedAt: number | null;
+  exportedAt: number | null;
+  exportedPath: string | null;
   restoredQuestion: string;
   hookSentence: string;
   coreInsights: string[];
@@ -76,11 +81,23 @@ export interface ReviewCardItem {
   modelUsed: string;
 }
 
+export type DrawerGroupPalette = "amber" | "slate" | "sage" | "ivory" | "rose";
+
+export interface DrawerGroupItem {
+  id: number;
+  name: string;
+  palette: DrawerGroupPalette;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface BeaconRecordItem {
   id: number;
   uuid: string;
   status: BeaconStatus;
   discardReason: DiscardReason | null;
+  drawerGroupId: number | null;
   rawInput: string;
   userNote: string | null;
   contextSource: string;
@@ -90,8 +107,12 @@ export interface BeaconRecordItem {
   sourceTitle: string;
   sourceAnchor: string | null;
   createdAt: number;
+  touchedAt: number;
   analyzedAt: number | null;
   reviewedAt: number | null;
+  exportedAt: number | null;
+  exportedPath: string | null;
+  trashedAt: number | null;
   restoredQuestion: string | null;
   hookSentence: string | null;
   coreInsights: string[];

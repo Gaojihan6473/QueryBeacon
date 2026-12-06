@@ -255,3 +255,43 @@ export function ActionIconButton({
     </button>
   );
 }
+
+interface ActionTextButtonProps {
+  label: string;
+  tooltip?: string;
+  tooltipAlign?: "center" | "left";
+  tone?: "default" | "danger";
+  active?: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  icon: ReactNode;
+}
+
+/** 左区轻工具图文按钮（如复制、导出），共享 qb-icon-action 交互与悬浮提示契约 */
+export function ActionTextButton({
+  label,
+  tooltip,
+  tooltipAlign = "center",
+  tone = "default",
+  active = false,
+  disabled = false,
+  onClick,
+  icon,
+}: ActionTextButtonProps) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label={label}
+      data-tooltip={tooltip ?? label}
+      data-tooltip-align={tooltipAlign}
+      data-tone={tone}
+      data-active={active ? "true" : undefined}
+      onClick={onClick}
+      className="qb-icon-action !w-auto gap-1.5 px-2 text-[12px] font-medium"
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}

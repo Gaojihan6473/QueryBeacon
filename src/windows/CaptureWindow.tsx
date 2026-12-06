@@ -920,7 +920,7 @@ export function CaptureWindow() {
       } else {
         setEscapeHint(
           hadImage
-            ? "已带文字转去外部 AI（截图已存至全部记录）"
+            ? "已带文字转去外部 AI（截图已存至抽屉）"
             : "已复制提问，按 Ctrl+V 粘贴",
         );
         escapeDelayTimerRef.current = window.setTimeout(() => {
@@ -1436,8 +1436,8 @@ export function CaptureWindow() {
             type="button"
             title={
               showRevealedDot
-                ? `打开主面板（有 ${readyCount} 条待批阅）`
-                : "打开主面板（查看全部记录与设置）"
+                ? `打开主面板（有 ${readyCount} 条新草稿）`
+                : "打开主面板（查看草稿、抽屉与设置）"
             }
             aria-label="打开主面板"
             onMouseDown={(e) => e.preventDefault()}
