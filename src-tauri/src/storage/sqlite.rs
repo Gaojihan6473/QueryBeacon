@@ -745,7 +745,7 @@ impl Database {
         Ok(normalized)
     }
 
-    /// 统计全库出现频次达到 `min_count` 的常用标签，供 AI 推演软词表参考。
+    /// 统计全库非废纸篓记录中出现频次达到 `min_count` 的常用标签，供 AI 推演软词表参考。
     pub fn list_frequent_topic_tags(
         &self,
         min_count: usize,
@@ -761,7 +761,8 @@ impl Database {
                 ORDER BY a2.version DESC
                 LIMIT 1
              )
-             WHERE COALESCE(b.custom_tags_json, a.topic_tags_json) IS NOT NULL",
+             WHERE b.trashed_at IS NULL
+               AND COALESCE(b.custom_tags_json, a.topic_tags_json) IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut counts: HashMap<String, (String, usize)> = HashMap::new();
@@ -789,6 +790,149 @@ impl Database {
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(limit);
         Ok(ranked.into_iter().map(|(tag, _)| tag).collect())
+    }
+
+    /// 组合「全库非废纸篓高频标签」与「本地最相似历史记录的标签」（仅取标签，不外发原文）。
+    pub fn list_candidate_topic_tags(
+        &self,
+        exclude_beacon_id: i64,
+        query_text: &str,
+        frequent_limit: usize,
+        related_limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let frequent = self.list_frequent_topic_tags(2, frequent_limit)?;
+        let mut combined = frequent;
+        let mut seen: HashSet<String> = combined.iter().map(|t| t.to_lowercase()).collect();
+
+        if related_limit == 0 {
+            return Ok(combined);
+        }
+
+        let related =
+            self.list_related_topic_tags(exclude_beacon_id, query_text, related_limit, &seen)?;
+        for tag in related {
+            if seen.insert(tag.to_lowercase()) {
+                combined.push(tag);
+            }
+        }
+        Ok(combined)
+    }
+
+    /// 在最近 500 条非废纸篓且带标签的历史记录中做轻量字面相似度匹配，仅返回命中的历史标签。
+    fn list_related_topic_tags(
+        &self,
+        exclude_beacon_id: i64,
+        query_text: &str,
+        limit: usize,
+        already_seen: &HashSet<String>,
+    ) -> Result<Vec<String>, StorageError> {
+        const SCAN_LIMIT: i64 = 500;
+        const MAX_MATCHED_RECORDS: usize = 3;
+
+        let trimmed_query = query_text.trim();
+        if trimmed_query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query_lower = trimmed_query.to_lowercase();
+        let query_terms = extract_similarity_terms(trimmed_query);
+
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT b.raw_input,
+                    COALESCE(a.restored_question, ''),
+                    COALESCE(b.custom_tags_json, a.topic_tags_json),
+                    (b.custom_tags_json IS NOT NULL OR b.cluster_id IS NOT NULL)
+             FROM beacons b
+             LEFT JOIN beacon_analyses a ON a.id = (
+                SELECT a2.id FROM beacon_analyses a2
+                WHERE a2.beacon_id = b.id
+                ORDER BY a2.version DESC
+                LIMIT 1
+             )
+             WHERE b.trashed_at IS NULL
+               AND b.id != ?1
+               AND COALESCE(b.custom_tags_json, a.topic_tags_json) IS NOT NULL
+             ORDER BY COALESCE(b.touched_at, b.created_at) DESC
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![exclude_beacon_id, SCAN_LIMIT], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+
+        let mut scored: Vec<(f64, Vec<String>)> = Vec::new();
+        for row in rows {
+            let (raw_input, restored_question, tags_json, is_curated) = row?;
+            let Ok(raw_tags) = serde_json::from_str::<Vec<String>>(&tags_json) else {
+                continue;
+            };
+            let tags = normalize_topic_tags(raw_tags, MAX_USER_TOPIC_TAGS);
+            if tags.is_empty() {
+                continue;
+            }
+
+            let direct_tag_hits = tags
+                .iter()
+                .filter(|t| t.chars().count() >= 2 && query_lower.contains(&t.to_lowercase()))
+                .count();
+
+            let mut shared_terms = 0usize;
+            let mut overlap_ratio = 0.0f64;
+            if !query_terms.is_empty() {
+                let mut record_text =
+                    String::with_capacity(raw_input.len() + restored_question.len() + 32);
+                record_text.push_str(&raw_input);
+                if !restored_question.is_empty() {
+                    record_text.push(' ');
+                    record_text.push_str(&restored_question);
+                }
+                for tag in &tags {
+                    record_text.push(' ');
+                    record_text.push_str(tag);
+                }
+                let record_terms = extract_similarity_terms(&record_text);
+                if !record_terms.is_empty() {
+                    shared_terms = query_terms.intersection(&record_terms).count();
+                    let denom = query_terms.len().min(record_terms.len()) as f64;
+                    overlap_ratio = shared_terms as f64 / denom;
+                }
+            }
+
+            let qualifies = direct_tag_hits > 0 || (shared_terms >= 2 && overlap_ratio >= 0.12);
+            if !qualifies {
+                continue;
+            }
+
+            let mut score =
+                (direct_tag_hits as f64) * 3.0 + (shared_terms as f64) + overlap_ratio * 2.0;
+            if is_curated {
+                score *= 1.25;
+            }
+            scored.push((score, tags));
+        }
+
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut out = Vec::new();
+        let mut local_seen = HashSet::new();
+        for (_, tags) in scored.into_iter().take(MAX_MATCHED_RECORDS) {
+            for tag in tags {
+                let key = tag.to_lowercase();
+                if already_seen.contains(&key) || !local_seen.insert(key) {
+                    continue;
+                }
+                out.push(tag);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn queue_reanalyze_with_hint(
@@ -1909,6 +2053,169 @@ fn map_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BeaconRecordItem>
     })
 }
 
+fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+fn is_cjk_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了'
+            | '吗'
+            | '呢'
+            | '啊'
+            | '吧'
+            | '呀'
+            | '是'
+            | '在'
+            | '有'
+            | '和'
+            | '与'
+            | '或'
+            | '也'
+            | '都'
+            | '就'
+            | '这'
+            | '那'
+            | '个'
+            | '一'
+            | '不'
+            | '我'
+            | '你'
+            | '他'
+            | '她'
+            | '它'
+            | '们'
+            | '为'
+            | '什'
+            | '么'
+            | '怎'
+            | '样'
+            | '如'
+            | '何'
+            | '可'
+            | '以'
+            | '会'
+            | '要'
+            | '到'
+            | '对'
+            | '把'
+            | '被'
+            | '让'
+            | '从'
+            | '给'
+            | '里'
+            | '中'
+            | '上'
+            | '下'
+            | '很'
+            | '太'
+            | '更'
+            | '最'
+            | '还'
+            | '只'
+            | '但'
+            | '而'
+            | '并'
+            | '且'
+            | '所'
+            | '因'
+            | '果'
+            | '用'
+            | '做'
+            | '说'
+            | '看'
+            | '想'
+            | '觉'
+            | '得'
+            | '能'
+            | '没'
+            | '好'
+            | '多'
+            | '少'
+            | '大'
+            | '小'
+    )
+}
+
+fn is_ascii_stop_word(word: &str) -> bool {
+    matches!(
+        word,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "this"
+            | "that"
+            | "from"
+            | "have"
+            | "what"
+            | "how"
+            | "why"
+            | "are"
+            | "not"
+            | "but"
+            | "you"
+            | "can"
+            | "was"
+            | "were"
+            | "will"
+            | "into"
+            | "about"
+            | "when"
+            | "where"
+    )
+}
+
+/// 提取用于轻量本地相似匹配的词元：英文/数字词（≥2 且非停用词）与去停用字后的中文二字切分。
+fn extract_similarity_terms(text: &str) -> HashSet<String> {
+    let mut terms = HashSet::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut HashSet<String>| {
+        if buf.len() >= 2 {
+            let lower = buf.to_ascii_lowercase();
+            if !lower.chars().all(|c| c.is_ascii_digit()) && !is_ascii_stop_word(&lower) {
+                out.insert(lower);
+            }
+        }
+        buf.clear();
+    };
+
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut HashSet<String>| {
+        if buf.len() >= 2 {
+            for pair in buf.windows(2) {
+                let mut token = String::with_capacity(6);
+                token.push(pair[0]);
+                token.push(pair[1]);
+                out.insert(token);
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk_buf, &mut terms);
+            ascii_buf.push(ch);
+        } else if is_cjk_ideograph(ch) {
+            flush_ascii(&mut ascii_buf, &mut terms);
+            if is_cjk_stop_char(ch) {
+                flush_cjk(&mut cjk_buf, &mut terms);
+            } else {
+                cjk_buf.push(ch);
+            }
+        } else {
+            flush_ascii(&mut ascii_buf, &mut terms);
+            flush_cjk(&mut cjk_buf, &mut terms);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut terms);
+    flush_cjk(&mut cjk_buf, &mut terms);
+    terms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2368,11 +2675,52 @@ mod tests {
             vec!["职场", "沟通"]
         );
 
-        // 3. 高频标签软词表按频次排序且过滤单次标签
+        // 3. 高频标签软词表按频次排序、过滤单次标签且排除废纸篓记录
         let frequent = db.list_frequent_topic_tags(2, 20).expect("frequent");
         assert_eq!(frequent, vec!["职场"]);
 
-        // 4. 删除并撤销后，手工标签完整恢复
+        let trashed_a = db
+            .insert_beacon("废纸篓测试一", &ctx, "ready")
+            .expect("insert trashed a");
+        let trashed_b = db
+            .insert_beacon("废纸篓测试二", &ctx, "ready")
+            .expect("insert trashed b");
+        db.update_beacon_tags(trashed_a, &["噪声标签".to_string()])
+            .expect("tag trashed a");
+        db.update_beacon_tags(trashed_b, &["噪声标签".to_string()])
+            .expect("tag trashed b");
+        db.trash_beacon(trashed_a).expect("trash a");
+        db.trash_beacon(trashed_b).expect("trash b");
+        let frequent_after_trash = db.list_frequent_topic_tags(2, 20).expect("frequent");
+        assert_eq!(frequent_after_trash, vec!["职场"]);
+
+        // 4. 相似历史记录补漏：仅出现 1 次的新主题在字面相似时被召回，废纸篓和无关记录不混入
+        let sleep_id = db
+            .insert_beacon("熬夜后第二天午睡醒来为什么更累", &ctx, "ready")
+            .expect("insert sleep");
+        db.update_beacon_tags(sleep_id, &["睡眠".to_string(), "昼夜节律".to_string()])
+            .expect("tag sleep");
+        let new_sleep_id = db
+            .insert_beacon("午睡超过40分钟醒来头昏的原因", &ctx, "queued")
+            .expect("insert new sleep");
+        let candidates = db
+            .list_candidate_topic_tags(new_sleep_id, "午睡超过40分钟醒来头昏的原因", 20, 6)
+            .expect("candidates");
+        assert!(candidates.contains(&"职场".to_string()));
+        assert!(candidates.contains(&"睡眠".to_string()));
+        assert!(candidates.contains(&"昼夜节律".to_string()));
+        assert!(!candidates.contains(&"噪声标签".to_string()));
+
+        // 无关记录（仅撞常见虚词“为什么”）不误召回单次标签
+        let unrelated_id = db
+            .insert_beacon("为什么咖啡豆要中度烘焙", &ctx, "queued")
+            .expect("insert unrelated");
+        let unrelated_candidates = db
+            .list_candidate_topic_tags(unrelated_id, "为什么咖啡豆要中度烘焙", 20, 6)
+            .expect("unrelated candidates");
+        assert_eq!(unrelated_candidates, vec!["职场"]);
+
+        // 5. 删除并撤销后，手工标签完整恢复
         let _ = db.delete_beacon(local_id).expect("delete");
         db.undo_delete_beacon(local_id).expect("undo");
         assert_eq!(

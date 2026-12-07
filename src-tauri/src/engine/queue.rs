@@ -1,6 +1,6 @@
 use crate::engine::reveal_gate;
 use crate::llm::client::{is_local_endpoint, LlmClient, LlmError};
-use crate::models::AiGenerateMode;
+use crate::models::{AiGenerateMode, ContextSource, QueuedBeacon};
 use crate::storage::sqlite::Database;
 use crate::storage::{attachments, credentials};
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,36 @@ fn load_effective_api_key(base_url: &str) -> Option<String> {
             None
         }
     }
+}
+
+fn load_candidate_topic_tags(db: &Database, beacon: &QueuedBeacon) -> Vec<String> {
+    let mut query_text = String::from(beacon.raw_input.trim());
+    if beacon.context_source == ContextSource::L1Selection.as_db_str() {
+        if let Some(ctx) = beacon
+            .context_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !query_text.is_empty() {
+                query_text.push(' ');
+            }
+            query_text.push_str(ctx);
+        }
+    }
+    if let Some(hint) = beacon
+        .user_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !query_text.is_empty() {
+            query_text.push(' ');
+        }
+        query_text.push_str(hint);
+    }
+    db.list_candidate_topic_tags(beacon.id, &query_text, 20, 6)
+        .unwrap_or_default()
 }
 
 pub fn spawn_inference_worker(
@@ -120,7 +150,7 @@ pub fn spawn_inference_worker(
                 let _ = app.emit("beacon:data-changed", ());
                 let image_data_url =
                     load_beacon_image_data_url(&data_dir, beacon.image_path.as_deref());
-                let frequent_tags = db.list_frequent_topic_tags(2, 20).unwrap_or_default();
+                let frequent_tags = load_candidate_topic_tags(&db, &beacon);
 
                 match client
                     .analyze_beacon(
@@ -212,7 +242,7 @@ pub fn spawn_inference_worker(
                     processed_any = true;
                     let image_data_url =
                         load_beacon_image_data_url(&data_dir, beacon.image_path.as_deref());
-                    let frequent_tags = db.list_frequent_topic_tags(2, 20).unwrap_or_default();
+                    let frequent_tags = load_candidate_topic_tags(&db, &beacon);
                     match client
                         .analyze_beacon(
                             &settings.llm_base_url,

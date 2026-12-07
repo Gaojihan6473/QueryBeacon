@@ -1,6 +1,9 @@
 use crate::models::{
-    normalize_topic_tags, AnalysisOutput, ContextSource, QueuedBeacon, MAX_AI_TOPIC_TAGS,
+    normalize_topic_tags, AnalysisOutput, ContextSource, PerspectiveModule, QueuedBeacon,
+    MAX_AI_TOPIC_TAGS,
 };
+use serde::Deserialize;
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -30,7 +33,8 @@ pub fn build_system_prompt() -> &'static str {
       "content": "该视角下具体、有启发性的客观拓展，60-140字，点到为止，拒绝套话"
     }
   ],
-  "topicTags": ["原子母题1", "细分切面1"]
+  "reusedTags": ["若用户消息末尾提供了已有历史标签且语义贴合则原样填入，不贴合或未提供时留空 []"],
+  "newTags": ["仅当 reusedTags 未覆盖关键维度时补充的新短词"]
 }
 
 请先在内心判断这条记录的质地，再自动匹配最合适的启发方式（绝不千篇一律套用同一模板）：
@@ -46,10 +50,10 @@ pub fn build_system_prompt() -> &'static str {
 2. 【禁止虚空反驳体】严禁动辄使用“A 是 X，但 B 未必是 Y”这类刻意唱反调的辩手句式，不要给用户强加立场再去反驳；
 3. 【禁止用问题回答问题】非备忘类记录的 coreInsights（2-3 条）必须给出实打实的信息增量（现实现象、成熟概念/效应名称、具体例子或思路切口），禁止写满空洞的反问句；
 4. 【模块弹性匹配】仅在确有延展价值时在 modules 中选 1-2 个最能带来灵感的视角；对于简单行动备忘/待办，modules 保持空数组 `[]`，不为了凑模块制造阅读噪音；只有在用户提出强断言或明确质疑时才按需考虑 boundary；
-5. 【分层原子标签】`topicTags` 输出 2–4 个纯中文/英文短词（简单行动备忘给 1–2 个，严禁带 `#` 号或标点）：
-   - **前 1–2 个必须是原子化上位母题词**（2–4 字通用高频领域词，如 `职场`、`沟通`、`管理`、`心理`、`架构`、`并发`、`前端`、`产品`、`写作`、`投资`、`AI`），**禁止把母题和修饰语焊死成孤立合成词**（例如应拆为 `["职场", "沟通", "个人魅力"]`，而不是只给 `["职场魅力"]`）；
-   - **后 1–2 个给具体细分切面或概念锚点**（2–6 字，如 `乐观锁`、`向上汇报`、`冷启动`），禁止同义重复（不要并列 `职场` 与 `职场发展`）；
-   - 若用户消息末尾提供了已有常用标签参考，语义贴合时优先复用原词以保持归类一致，切勿生搬硬套；
+5. 【分层原子标签】`reusedTags` 与 `newTags` 合并后共输出 2–4 个纯中文/英文短词（简单行动备忘合计 1–2 个，严禁带 `#` 号或标点）：
+   - **先复用再新建**：若用户消息末尾提供了已有历史标签参考，语义真正贴合时必须将原词填入 `reusedTags`（宁缺毋滥，不贴合或未提供词表时直接留空 `[]`，严禁硬凑）；
+   - **按需补充新词**：仅当 `reusedTags` 无法覆盖核心母题或细分切面时，在 `newTags` 中补足，禁止与 `reusedTags` 同义重复（不要并列 `职场` 与 `职场发展`）；
+   - **分层结构**：合并后的前 1–2 个必须是原子化上位母题词（2–4 字通用高频领域词，如 `职场`、`沟通`、`管理`、`心理`、`架构`、`并发`、`前端`、`产品`、`写作`、`投资`、`AI`），**禁止把母题和修饰语焊死成孤立合成词**（例如应拆为 `["职场", "沟通", "个人魅力"]`，而不是只给 `["职场魅力"]`）；后 1–2 个给具体细分切面或概念锚点（2–6 字，如 `乐观锁`、`向上汇报`、`冷启动`）；
 6. 【克制留白】不求解释得面面俱到，重在言简意赅、客观真诚、能让人产生“换这个角度看有意思”的灵感；切忌编造原文未出现的细节。"#
 }
 
@@ -80,7 +84,7 @@ pub fn build_user_prompt(
     }
     if !frequent_tags.is_empty() {
         prompt.push_str(
-            "\n\n【用户已有常用标签参考（语义贴合时优先复用以保持归类一致，无需硬凑）】\n",
+            "\n\n【用户已有历史标签参考（语义真正贴合时原样填入 reusedTags；不贴合请留空，切勿硬凑）】\n",
         );
         prompt.push_str(&frequent_tags.join("、"));
     }
@@ -160,24 +164,49 @@ pub(crate) fn build_capture_prompt_with_image(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAnalysisOutput {
+    restored_question: String,
+    hook_sentence: String,
+    #[serde(default)]
+    core_insights: Vec<String>,
+    #[serde(default)]
+    modules: Vec<PerspectiveModule>,
+    #[serde(default)]
+    reused_tags: Vec<String>,
+    #[serde(default)]
+    new_tags: Vec<String>,
+    #[serde(default)]
+    topic_tags: Vec<String>,
+}
+
+#[cfg(test)]
 pub fn parse_analysis_json(raw: &str) -> Result<AnalysisOutput, PromptParseError> {
+    parse_analysis_json_with_candidates(raw, &[])
+}
+
+pub fn parse_analysis_json_with_candidates(
+    raw: &str,
+    candidate_tags: &[String],
+) -> Result<AnalysisOutput, PromptParseError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(PromptParseError::EmptyResponse);
     }
 
     let cleaned = strip_markdown_fence(trimmed);
-    let mut parsed: AnalysisOutput = serde_json::from_str(cleaned)?;
-    parsed.restored_question = parsed.restored_question.trim().to_string();
-    parsed.hook_sentence = parsed.hook_sentence.trim().to_string();
-    parsed.core_insights = parsed
+    let raw_parsed: RawAnalysisOutput = serde_json::from_str(cleaned)?;
+    let restored_question = raw_parsed.restored_question.trim().to_string();
+    let hook_sentence = raw_parsed.hook_sentence.trim().to_string();
+    let core_insights = raw_parsed
         .core_insights
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .take(3)
         .collect();
-    parsed.modules = parsed
+    let modules = raw_parsed
         .modules
         .into_iter()
         .map(|mut m| {
@@ -188,13 +217,42 @@ pub fn parse_analysis_json(raw: &str) -> Result<AnalysisOutput, PromptParseError
         .filter(|m| !m.label.is_empty() && !m.content.is_empty())
         .take(2)
         .collect();
-    parsed.topic_tags = normalize_topic_tags(parsed.topic_tags, MAX_AI_TOPIC_TAGS);
 
-    if parsed.restored_question.is_empty() || parsed.hook_sentence.is_empty() {
+    // 兼容新格式（reusedTags + newTags）与老格式（topicTags），并按候选词表还原历史标准大小写。
+    let canonical_map: HashMap<String, &str> = candidate_tags
+        .iter()
+        .map(|t| (t.to_lowercase(), t.as_str()))
+        .collect();
+    let merged_tags = raw_parsed
+        .reused_tags
+        .into_iter()
+        .chain(raw_parsed.new_tags)
+        .chain(raw_parsed.topic_tags)
+        .map(|tag| {
+            let trimmed_tag = tag
+                .trim()
+                .trim_start_matches(['#', '＃'])
+                .trim_end_matches([',', '，', ';', '；'])
+                .trim();
+            if let Some(&canonical) = canonical_map.get(&trimmed_tag.to_lowercase()) {
+                canonical.to_string()
+            } else {
+                tag
+            }
+        });
+    let topic_tags = normalize_topic_tags(merged_tags, MAX_AI_TOPIC_TAGS);
+
+    if restored_question.is_empty() || hook_sentence.is_empty() {
         return Err(PromptParseError::MissingRequiredFields);
     }
 
-    Ok(parsed)
+    Ok(AnalysisOutput {
+        restored_question,
+        hook_sentence,
+        core_insights,
+        modules,
+        topic_tags,
+    })
 }
 
 fn strip_markdown_fence(input: &str) -> &str {
@@ -358,5 +416,33 @@ mod tests {
 }"#;
         let out = parse_analysis_json(raw).expect("normalized json");
         assert_eq!(out.topic_tags, vec!["职场", "AI", "沟通", "管理"]);
+    }
+
+    #[test]
+    fn merges_reused_and_new_tags_with_canonical_casing_and_allows_empty_reused() {
+        let candidates = vec!["AI".to_string(), "职场".to_string(), "睡眠".to_string()];
+        let raw = r##"{
+  "restoredQuestion": "为什么提拔业务最强的人容易带散团队？",
+  "hookSentence": "个人能力与组织管理是两套能力模型。",
+  "coreInsights": [],
+  "modules": [],
+  "reusedTags": ["#职场", "ai"],
+  "newTags": ["AI", "管理", "彼得原理", "多余第五个"]
+}"##;
+        let out =
+            super::parse_analysis_json_with_candidates(raw, &candidates).expect("split tag json");
+        assert_eq!(out.topic_tags, vec!["职场", "AI", "管理", "彼得原理"]);
+
+        let fresh = r#"{
+  "restoredQuestion": "周末露营需要准备哪些轻量化装备？",
+  "hookSentence": "优先控制睡眠系统与炊具重量。",
+  "coreInsights": [],
+  "modules": [],
+  "reusedTags": [],
+  "newTags": ["户外", "露营装备"]
+}"#;
+        let out_fresh = super::parse_analysis_json_with_candidates(fresh, &candidates)
+            .expect("empty reused json");
+        assert_eq!(out_fresh.topic_tags, vec!["户外", "露营装备"]);
     }
 }

@@ -911,6 +911,9 @@ async function run() {
     if (renderedText.includes("界面加载出现异常")) {
       throw new Error(`Review window hit ErrorBoundary: ${renderedText}`);
     }
+    if (!renderedText.includes("14 天未动自然沉降至抽屉")) {
+      throw new Error("The draft header should show the drawer settlement hint");
+    }
     console.log("[smoke] Main panel created & rendered cleanly (zero white screen).");
 
     // 验证顶栏最大化 / 还原按钮与 Rust 状态同步

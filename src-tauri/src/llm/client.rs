@@ -1,4 +1,6 @@
-use crate::llm::prompts::{build_system_prompt, build_user_prompt, parse_analysis_json};
+use crate::llm::prompts::{
+    build_system_prompt, build_user_prompt, parse_analysis_json_with_candidates,
+};
 use crate::models::{AnalysisOutput, ContextSource, QueuedBeacon};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -307,7 +309,7 @@ impl LlmClient {
                 .and_then(|c| c.message.content)
                 .unwrap_or_default();
 
-            match parse_analysis_json(&content) {
+            match parse_analysis_json_with_candidates(&content, frequent_tags) {
                 Ok(output) => return Ok((output, total_tokens)),
                 Err(err) => {
                     last_parse_err = err.to_string();

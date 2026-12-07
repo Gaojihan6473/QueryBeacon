@@ -1949,6 +1949,10 @@ body,
   background-size: 20px 20px;
 }
 
+.qb-drawer-empty-state {
+  padding-block: 32px 56px;
+}
+
 .qb-drawer-rail {
   width: 312px;
   background-color: var(--drawer-rail-bg);

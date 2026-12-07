@@ -2,7 +2,7 @@
 
 | 属性 | 说明 |
 | :--- | :--- |
-| **当前基线版本** | `v0.2.5`（Windows 10 `19041+` / Windows 11 x64） |
+| **当前基线版本** | `v0.2.6`（Windows 10 `19041+` / Windows 11 x64） |
 | **文档定位** | 系统架构、底层实现契约、数据模型、非功能红线与发布流程的唯一技术基准 |
 | **配套文档** | 产品规格见 [querybeacon_prd.md](querybeacon_prd.md)；核心理念见 [querybeacon_philosophy.md](querybeacon_philosophy.md) |
 
@@ -116,6 +116,7 @@ flowchart TB
 * `voice_app_id` 存入设置 JSON，`APIKey` / `APISecret` 托管于 Windows Credential Manager；状态与文本经 `beacon:voice-state` / `beacon:voice-transcript` 事件实时推送至捕获窗，停止/超时/关闭瞬间发送结束帧并立即销毁音频流。
 
 ### 2.4 主面板编辑、标签与状态一致性
+* **空态位置：** `RecordsTabView` 的空工作台、草稿、分组、搜索和废纸篓共用 `.qb-drawer-empty-state`，通过上下 `32px / 56px` 内边距将内容居中点上移 `12px`。
 * **统一双翼抽屉工作台（A2 前后场金线分区）：** 移除原独立 `ReviewTabView` 与顶栏 Tab 导航，主窗口直达 `RecordsTabView` 的 `2C × C1-B` 双翼工作台（左主翼自适应 `flex-1` 通栏搜索 + 轻量 `+ 写草稿` 按钮 + 双列/单列纸卡流，右翼固定 `312px` `DrawerGroupRail` 单滚动容器 + `scrollbar-gutter: stable` 确保上下 0px 右侧齐平，居中 `640px` `DrawerDetailModal` 暖纸详情浮笺，底部 100% 留白）。右翼以 `.qb-drawer-gold-divider` 渐隐暖金细线切分上方前场「草稿」（A2 眉标 + `.is-draft-loose` 微散暖白活页纸叠，对应 `cluster_id IS NULL AND status IN ('queued','processing','ready','failed')`）与下方后场「抽屉」（第一摞「未分组」100% 复用中性素纸叠，对应 `cluster_id IS NULL AND status IN ('archived','expired','exported','escalated')`，往下为自定义彩色纸叠）。`beacon-review` 建窗显式调用 `.disable_drag_drop_handler()` 解除 Windows WebView2 文件拖放 `IDropTarget` 劫持以启用原生 HTML5 卡片/分组跨区拖拽（含搜索态向 0 命中分组拖入），前端同步拦截外部 `Files` 拖入防误导航。
 * **逐条未读高亮与提醒契约（零 Schema 变更）：** `RecordsTabView` 接收 `list_all_records` 返回的全部非废纸篓记录，通过 `resolveRecordBucket` 互斥划分为前场 `draft`、抽屉 `unfiled` 与自定义分组 `number`。复用 `beacons.reviewed_at` 持久化“是否已点开查看”状态：新捕获进入草稿区的活跃记录初始 `reviewed_at = NULL`（`escalated` 与原地 `create_blank_draft` 初始即写入 `reviewed_at`），前端 `isUnreadDraftRecord` 对此类卡片呈现淡暖纸高亮（`data-unread="true"`，无渐变、无角标圆点）；`mark_beacon_viewed(beacon_id)`、`move_beacon_to_group(beacon_id, group_id)`（移入分组或抽屉「未分组」并置 `status = 'archived'`）与 `move_beacon_to_draft(beacon_id)`（从抽屉移回前场草稿、续期 14 天且不误亮未读灯）统一收口于 `src/shared/ipc.ts` 并触发 `reveal_gate` 重算。`reveal_gate` 统计 `status = 'ready' AND cluster_id IS NULL AND reviewed_at IS NULL`（按立即 / 延迟 N 小时 / 固定时段三模式门控）。
 * **精简卡片与详情浮笺：** 卡片底脚移除 `已导出` 外显印记（详情浮笺仍保留 `已导出笔记 ↗` 打开入口）；抽屉「未分组」中 `status = 'expired'` 的沉降记录在底脚轻显 `自然沉降`；详情浮笺顶栏保持极简（仅展示创建时间、上下翻页与关闭，无分组下拉），底部操作栏原地支持 `整理中 / 重新整理 / 生成线索`。跨区与分组 IPC 收口于 `src/shared/ipc.ts`。`create_drawer_group`、`delete_drawer_group`、`move_beacon_to_group` 与 `move_beacon_to_draft` 维护记录归属、状态与人工覆盖锁。删除分组将组内记录退回抽屉「未分组」（`archived`）。
@@ -133,7 +134,7 @@ flowchart TB
 ### 2.5 AI 推理管线、本地闭环与外部出口
 * **统一协议与多模态降级：** `LlmClient` 适配任意 OpenAI 兼容 `/v1/chat/completions` 端点（含本地 Ollama）；`MessageContent` 采用 `#[serde(untagged)]` 枚举（无图序列化为纯文本，有图时仅 `user` 角色发送 `text + image_url`）；遇 `400/422` 判定模型不支持视觉时，有文字则降级纯文本重试，纯图零字则静默转 `ready` 待切换视觉模型后补算。
 * **模型预设与结构化约束：** `src/windows/review/helpers.ts` 按厂商/模型维护多端点预设，新配置默认 DeepSeek `deepseek-flash`（直连关闭思考模式）；直连 OpenAI GPT-5/6 探测用 `max_completion_tokens` 且省略采样温度；优先 `response_format: json_schema`，不支持则退回 Prompt 约束 + 严格 `serde_json` 校验；`PerspectiveKind` 支持 6 类现行视角并向下兼容 `challenge | history | mvp` 及 `#[serde(other)]` 兜底；网络失败按 `10s / 30s / 2m / 10m` 指数退避重试，解析失败最多重试 2 次。
-* **识趣门控与成本防线：** 单次选区硬截断 ≤ 1500 字符；Prompt 含备忘/行动速记门控与 Top 20 本地高频标签软词表；支持「手动按需生成 AI 线索」开关与每日推演软上限。
+* **识趣门控与成本防线：** 单次选区硬截断 ≤ 1500 字符；Prompt 含备忘/行动速记门控与历史标签词表（非废纸篓 Top 20 高频标签 + 本地相似历史记录补漏标签，仅传标签词不外发原文），输出采用 `reusedTags` / `newTags` 先复用再新建并向下兼容 `topicTags`；支持「手动按需生成 AI 线索」开关与每日推演软上限。
 * **无 API Key 本地闭环与原位补算：** 未配置有效云端凭据且非本地端点时，`submit_beacon` 直接以 `status = 'ready'` 入库，详情与导出通过 `LEFT JOIN` 完整运作；补填凭据后 Worker 先清空 `queued`，空闲时对仍在 `ready` 且缺分析的记录调用 `attach_analysis_preserving_status` 原位补算（不篡改用户已改状态，遇 401/403 暂停而不将本地记录标为 `failed`）。
 * **逃生舱与本地导出：** 逃生舱将原话与保留选区写入剪贴板，优先以 URL Query（编码 ≤ 2000 字符）打开目标 AI，否则打开首页并提示粘贴；`MarkdownExporter` 先写 `.tmp` 再原子重命名，输出标准 YAML Frontmatter 并同步图片至 `assets/<uuid>.jpg`。
 
@@ -298,7 +299,7 @@ stateDiagram-v2
 
 ## 6. 演进技术路线（仅列尚未落地的技术增量）
 
-> `v0.1` 至 `v0.2.5` 已落地能力见第 2、3 节当前基线，此处仅规划后续增量（与 [querybeacon_prd.md](querybeacon_prd.md) 第 4 节严格对齐）。
+> `v0.1` 至 `v0.2.6` 已落地能力见第 2、3 节当前基线，此处仅规划后续增量（与 [querybeacon_prd.md](querybeacon_prd.md) 第 4 节严格对齐）。
 
 ### 6.1 `v0.2` 下阶段工程重心（`L4` 轻转场 + `L3-a` 画面显影）
 * **`L4` 同批碎片轻收口与一键转场（第一优先）：** 在主面板支持连续记录多选与手动触发轻汇总命令（复用既有 `LlmClient` 与原话/选区/截图上下文，绝不引入后台录音转写），按模板生成忠于用户原话的追问清单、待确认项或结构化上下文包，一键写入剪贴板并支持事务批量置为 `archived`。
@@ -312,7 +313,7 @@ stateDiagram-v2
 
 ---
 
-## 7. 实际代码目录结构（对齐 `v0.2.5` 仓库）
+## 7. 实际代码目录结构（对齐 `v0.2.6` 仓库）
 
 ```text
 QueryBeacon/

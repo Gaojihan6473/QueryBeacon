@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Hash,
   Image as ImageIcon,
   Inbox,
   PenLine,
@@ -675,6 +676,8 @@ export function RecordsTabView({
 
   const [query, setQuery] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [tagSuggestOpen, setTagSuggestOpen] = useState(false);
+  const [showSinglesInSuggest, setShowSinglesInSuggest] = useState(false);
   // 正常态视角："draft" = 上方前场草稿（默认），"unfiled" = 下方抽屉未分组，number = 某分组 id
   const [activeBucket, setActiveBucket] = useState<DrawerBucket>("draft");
   // 搜索态二次聚焦：null = 全部命中，"draft" / "unfiled" / number = 仅该区命中
@@ -702,6 +705,7 @@ export function RecordsTabView({
     return () => media.removeEventListener("change", onChange);
   }, []);
 
+  const searchBoxContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const trashSearchInputRef = useRef<HTMLInputElement | null>(null);
   const searchFlashTimerRef = useRef<number | null>(null);
@@ -754,12 +758,57 @@ export function RecordsTabView({
       detailRecordId !== null ||
         trashDetailId !== null ||
         editingGroupId !== null ||
-        composingDraft,
+        composingDraft ||
+        tagSuggestOpen,
     );
     return () => {
       onDetailOpenChange?.(false);
     };
-  }, [composingDraft, detailRecordId, editingGroupId, onDetailOpenChange, trashDetailId]);
+  }, [
+    composingDraft,
+    detailRecordId,
+    editingGroupId,
+    onDetailOpenChange,
+    tagSuggestOpen,
+    trashDetailId,
+  ]);
+
+  // 标签筛选浮层：点击外部、按 Esc 或切入废纸篓/详情时自动收起
+  useEffect(() => {
+    if (!tagSuggestOpen) {
+      setShowSinglesInSuggest(false);
+      return;
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        searchBoxContainerRef.current &&
+        !searchBoxContainerRef.current.contains(target)
+      ) {
+        setTagSuggestOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setTagSuggestOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [tagSuggestOpen]);
+
+  useEffect(() => {
+    if (inTrash || detailRecordId !== null || composingDraft) {
+      setTagSuggestOpen(false);
+    }
+  }, [composingDraft, detailRecordId, inTrash]);
 
   // Ctrl+K 快速聚焦搜索框（活跃抽屉与废纸篓均可使用）
   useEffect(() => {
@@ -830,7 +879,28 @@ export function RecordsTabView({
     };
   }, [drawerRecords, resolveRecordBucket]);
 
-  const effectiveQuery = query.trim();
+  const isHashPrefixSearch = useMemo(
+    () => tagSuggestOpen && /^[#＃]/.test(query.trim()),
+    [query, tagSuggestOpen],
+  );
+  const hashFilterKeyword = useMemo(
+    () => (isHashPrefixSearch ? query.trim().replace(/^[#＃]+/, "").trim().toLowerCase() : ""),
+    [isHashPrefixSearch, query],
+  );
+  const { frequentSuggestions, singleSuggestions } = useMemo(() => {
+    const frequent: TagStat[] = [];
+    const single: TagStat[] = [];
+    for (const item of availableTags) {
+      if (hashFilterKeyword && !item.tag.toLowerCase().includes(hashFilterKeyword)) {
+        continue;
+      }
+      if (item.count >= 2) frequent.push(item);
+      else single.push(item);
+    }
+    return { frequentSuggestions: frequent, singleSuggestions: single };
+  }, [availableTags, hashFilterKeyword]);
+
+  const effectiveQuery = isHashPrefixSearch ? "" : query.trim();
   const searchTokens = useMemo(() => tokenizeSearchQuery(effectiveQuery), [effectiveQuery]);
   const hasActiveFilter = !inTrash && Boolean(effectiveQuery || selectedTags.length > 0);
 
@@ -1108,7 +1178,7 @@ export function RecordsTabView({
   if (!inTrash && drawerRecords.length === 0 && drawerGroups.length === 0) {
     const isCompletelyEmpty = trashedRecords.length === 0;
     return (
-      <div className="qb-drawer-dot-grid relative flex h-full flex-col items-center justify-center px-8 text-center">
+      <div className="qb-drawer-dot-grid qb-drawer-empty-state relative flex h-full flex-col items-center justify-center px-8 text-center">
         {trashedRecords.length > 0 && (
           <div className="absolute top-3.5 right-4">
             <button
@@ -1176,9 +1246,15 @@ export function RecordsTabView({
       {/* 左主翼：活跃双列纸卡流 或 同台废纸篓双列褪色纸卡流 */}
       <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {inTrash ? (
-          <div data-drawer-trash-view="true" className="qb-scroll flex-1 overflow-y-auto px-6 pt-4 pb-8">
+          <div
+            data-drawer-trash-view="true"
+            className={`qb-scroll flex-1 overflow-y-auto px-6 pt-4 ${
+              visibleTrashedRecords.length === 0 ? "pb-0" : "pb-8"
+            }`}
+          >
+            <div className="flex min-h-full flex-col">
             {/* 顶栏与草稿页同高 38px：废纸篓搜索框 + 克制清空纸篓 */}
-            <div className="mb-4 flex items-center gap-2">
+            <div className="mb-4 flex shrink-0 items-center gap-2">
               <div
                 className="qb-search-box flex min-h-[38px] min-w-0 flex-1 items-center gap-1.5 rounded-[9px] px-3 py-1.5"
                 style={{ backgroundColor: "var(--bg-elevated)" }}
@@ -1190,7 +1266,7 @@ export function RecordsTabView({
                   aria-label="搜索废纸篓记录"
                   value={trashQuery}
                   onChange={(e) => setTrashQuery(e.target.value)}
-                  placeholder="搜索废纸篓中的原话、现场或来源…"
+                  placeholder="搜索废纸篓中的记录…"
                   className="min-w-[80px] flex-1 border-0 bg-transparent text-[13px] outline-none select-text"
                   style={{ color: "var(--text-primary)" }}
                 />
@@ -1255,27 +1331,40 @@ export function RecordsTabView({
             </div>
 
             {/* 废纸篓视角标题行（中性克制，零报错红条） */}
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-2">
-                <Trash2 size={13.5} className="shrink-0" style={{ color: "var(--text-muted)" }} />
+            <div className="mb-3 flex shrink-0 items-center justify-between gap-3">
+              <div className="flex min-w-0 items-baseline gap-2">
+                <Trash2
+                  size={13.5}
+                  className="shrink-0 self-center"
+                  style={{ color: "var(--text-muted)" }}
+                />
                 <span
-                  className="text-[13px] font-semibold"
+                  className="text-[13px] leading-[18px] font-semibold"
                   style={{ color: "var(--text-primary)" }}
                 >
                   废纸篓
                 </span>
-                <span className="qb-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                <span
+                  className="qb-mono text-[12px] leading-[18px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
                   {visibleTrashedRecords.length}
                 </span>
               </div>
-              <span className="shrink-0 text-[11px]" style={{ color: "var(--text-faint)" }}>
+              <span
+                className="shrink-0 text-[11px] leading-[18px]"
+                style={{ color: "var(--text-faint)" }}
+              >
                 30 天后静默清除 · 悬停一键捡回
               </span>
             </div>
 
             {/* 废纸篓空态 或 双列褪色虚线纸卡 */}
             {visibleTrashedRecords.length === 0 ? (
-              <div className="flex min-h-[300px] flex-col items-center justify-center rounded-[10px] px-6 py-10 text-center">
+              <div
+                data-trash-empty-state="true"
+                className="qb-drawer-empty-state flex flex-1 flex-col items-center justify-center rounded-[10px] px-6 text-center"
+              >
                 <div
                   className="mb-3 flex h-11 w-11 items-center justify-center rounded-full"
                   style={{ backgroundColor: "var(--bg-subtle)", color: "var(--text-muted)" }}
@@ -1533,83 +1622,247 @@ export function RecordsTabView({
                 );
               })()
             )}
+            </div>
           </div>
         ) : (
-          <div className="qb-scroll flex-1 overflow-y-auto px-6 pt-4 pb-8">
+          <div
+            className={`qb-scroll flex-1 overflow-y-auto px-6 pt-4 ${
+              visibleRecords.length === 0 ? "pb-0" : "pb-8"
+            }`}
+          >
+          <div className="flex min-h-full flex-col">
           {/* 通栏搜索框 + 轻量「+ 写草稿」入口 */}
-          <div className="mb-4 flex items-center gap-2">
-            <div
-              className={`qb-search-box flex min-h-[38px] min-w-0 flex-1 flex-wrap items-center gap-1.5 rounded-[9px] px-3 py-1.5 ${
-                searchFlashing ? "qb-search-flash" : ""
-              }`}
-              style={{ backgroundColor: "var(--bg-elevated)" }}
-            >
-              <Search size={14} className="shrink-0" style={{ color: "var(--text-muted)" }} />
+          <div className="mb-4 flex shrink-0 items-center gap-2">
+            <div ref={searchBoxContainerRef} className="relative min-w-0 flex-1">
+              <div
+                className={`qb-search-box flex min-h-[38px] min-w-0 flex-wrap items-center gap-1.5 rounded-[9px] px-3 py-1.5 ${
+                  searchFlashing ? "qb-search-flash" : ""
+                }`}
+                style={{ backgroundColor: "var(--bg-elevated)" }}
+              >
+                <Search size={14} className="shrink-0" style={{ color: "var(--text-muted)" }} />
 
-              {selectedTags.map((tag) => (
-                <span
-                  key={tag}
-                  data-selected-tag={tag}
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-[1px] text-[11px] font-medium"
-                  style={{
-                    backgroundColor: "var(--status-ready-bg)",
-                    color: "var(--status-ready-fg)",
-                    border: "1px solid var(--status-ready-border)",
+                {selectedTags.map((tag) => (
+                  <span
+                    key={tag}
+                    data-selected-tag={tag}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-[1px] text-[11px] font-medium"
+                    style={{
+                      backgroundColor: "var(--status-ready-bg)",
+                      color: "var(--status-ready-fg)",
+                      border: "1px solid var(--status-ready-border)",
+                    }}
+                  >
+                    <span style={{ color: "var(--accent-beacon)" }}>#</span>
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      aria-label={`取消标签筛选 ${tag}`}
+                      title={`取消 #${tag}`}
+                      onClick={() => toggleSelectedTag(tag)}
+                      className="ml-0.5 inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 hover:opacity-75"
+                      style={{ color: "inherit" }}
+                    >
+                      <X size={9.5} />
+                    </button>
+                  </span>
+                ))}
+
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  aria-label="搜索记录或标签"
+                  value={query}
+                  onChange={(e) => {
+                    const nextValue = e.target.value;
+                    setQuery(nextValue);
+                    if (/^[#＃]/.test(nextValue.trim()) && availableTags.length > 0) {
+                      setTagSuggestOpen(true);
+                    }
                   }}
-                >
-                  <span style={{ color: "var(--accent-beacon)" }}>#</span>
-                  <span>{tag}</span>
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === "Backspace" && query === "" && selectedTags.length > 0) {
+                      e.preventDefault();
+                      setSelectedTags((prev) => prev.slice(0, -1));
+                    } else if (e.key === "Escape" && tagSuggestOpen) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setTagSuggestOpen(false);
+                    }
+                  }}
+                  placeholder={
+                    selectedTags.length > 0
+                      ? "继续输入关键词（支持多词乱序匹配）…"
+                      : "搜索想法、摘录、批注或标签…"
+                  }
+                  className="min-w-[80px] flex-1 border-0 bg-transparent text-[13px] outline-none select-text"
+                  style={{ color: "var(--text-primary)" }}
+                />
+
+                {(query.length > 0 || selectedTags.length > 0) && (
                   <button
                     type="button"
-                    aria-label={`取消标签筛选 ${tag}`}
-                    title={`取消 #${tag}`}
-                    onClick={() => toggleSelectedTag(tag)}
-                    className="ml-0.5 inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 hover:opacity-75"
-                    style={{ color: "inherit" }}
+                    aria-label="清空搜索"
+                    title="清空搜索与标签筛选"
+                    onClick={() => {
+                      setQuery("");
+                      setSelectedTags([]);
+                      setSearchFocusBucket(null);
+                      setTagSuggestOpen(false);
+                      searchInputRef.current?.focus();
+                    }}
+                    className="qb-transition inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent hover:bg-[var(--bg-subtle)]"
+                    style={{ color: "var(--text-muted)" }}
                   >
-                    <X size={9.5} />
+                    <X size={12} />
                   </button>
-                </span>
-              ))}
+                )}
 
-              <input
-                ref={searchInputRef}
-                type="text"
-                aria-label="搜索记录或标签"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === "Backspace" && query === "" && selectedTags.length > 0) {
-                    e.preventDefault();
-                    setSelectedTags((prev) => prev.slice(0, -1));
-                  }
-                }}
-                placeholder={
-                  selectedTags.length > 0
-                    ? "继续输入关键词（支持多词乱序匹配）…"
-                    : "搜索原话、现场、批注或来源…"
-                }
-                className="min-w-[80px] flex-1 border-0 bg-transparent text-[13px] outline-none select-text"
-                style={{ color: "var(--text-primary)" }}
-              />
+                {availableTags.length > 0 && (
+                  <button
+                    type="button"
+                    data-tag-filter-trigger="true"
+                    aria-label="按标签筛选"
+                    aria-expanded={tagSuggestOpen}
+                    title="按 # 标签筛选（支持多选叠加，也可输入 # 唤起）"
+                    onClick={() => setTagSuggestOpen((v) => !v)}
+                    className="qb-transition inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 p-0 hover:bg-[var(--bg-subtle)]"
+                    style={{
+                      backgroundColor: tagSuggestOpen ? "var(--bg-subtle)" : "transparent",
+                      color:
+                        tagSuggestOpen || selectedTags.length > 0
+                          ? "var(--accent-beacon)"
+                          : "var(--text-muted)",
+                    }}
+                  >
+                    <Hash size={13} />
+                  </button>
+                )}
+              </div>
 
-              {(query.length > 0 || selectedTags.length > 0) && (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  title="清空搜索与标签筛选"
-                  onClick={() => {
-                    setQuery("");
-                    setSelectedTags([]);
-                    setSearchFocusBucket(null);
-                    searchInputRef.current?.focus();
-                  }}
-                  className="qb-transition inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent hover:bg-[var(--bg-subtle)]"
-                  style={{ color: "var(--text-muted)" }}
+              {tagSuggestOpen && availableTags.length > 0 && (
+                <div
+                  data-tag-filter-popover="true"
+                  className="qb-tag-popover qb-scroll absolute right-0 left-0 z-30 mt-1.5 max-h-[300px] overflow-y-auto rounded-[10px] p-2.5"
+                  role="region"
+                  aria-label="标签筛选列表"
                 >
-                  <X size={12} />
-                </button>
+                  <div
+                    className="mb-2 flex items-center justify-between px-0.5 text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    <span>
+                      {frequentSuggestions.length > 0
+                        ? "高频主题（≥ 2 条 · 支持多选叠加）"
+                        : "全部标签（支持多选叠加）"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setTagSuggestOpen(false)}
+                      className="cursor-pointer border-0 bg-transparent p-0 text-[11px] hover:opacity-80"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      收起
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {(frequentSuggestions.length > 0
+                      ? frequentSuggestions
+                      : singleSuggestions
+                    ).map((item) => {
+                      const picked = selectedTags.some(
+                        (t) => t.toLowerCase() === item.tag.toLowerCase(),
+                      );
+                      return (
+                        <button
+                          key={item.tag}
+                          type="button"
+                          data-suggest-tag={item.tag}
+                          onClick={() => {
+                            toggleSelectedTag(item.tag);
+                            if (/^[#＃]/.test(query.trim())) setQuery("");
+                          }}
+                          className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px]"
+                          style={{
+                            backgroundColor: picked
+                              ? "var(--status-ready-bg)"
+                              : "var(--bg-subtle)",
+                            color: picked
+                              ? "var(--status-ready-fg)"
+                              : "var(--text-primary)",
+                            border: picked
+                              ? "1px solid var(--status-ready-border)"
+                              : "1px solid var(--border-hairline)",
+                            fontWeight: picked ? 500 : 400,
+                          }}
+                        >
+                          <span style={{ color: "var(--accent-beacon)" }}>#</span>
+                          <span>{item.tag}</span>
+                          <span className="qb-mono text-[10.5px] opacity-65">{item.count}</span>
+                        </button>
+                      );
+                    })}
+                    {frequentSuggestions.length === 0 && singleSuggestions.length === 0 && (
+                      <span className="px-1 text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                        没有匹配的标签
+                      </span>
+                    )}
+                  </div>
+
+                  {frequentSuggestions.length > 0 && singleSuggestions.length > 0 && (
+                    <div
+                      className="mt-2.5 pt-2"
+                      style={{ borderTop: "1px solid var(--border-hairline)" }}
+                    >
+                      {!showSinglesInSuggest && !hashFilterKeyword ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowSinglesInSuggest(true)}
+                          className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] hover:opacity-80"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          展开其余 {singleSuggestions.length} 个单次标签 ▾
+                        </button>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {singleSuggestions.map((item) => {
+                            const picked = selectedTags.some(
+                              (t) => t.toLowerCase() === item.tag.toLowerCase(),
+                            );
+                            return (
+                              <button
+                                key={item.tag}
+                                type="button"
+                                data-suggest-tag={item.tag}
+                                onClick={() => {
+                                  toggleSelectedTag(item.tag);
+                                  if (/^[#＃]/.test(query.trim())) setQuery("");
+                                }}
+                                className="qb-transition inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px]"
+                                style={{
+                                  backgroundColor: picked
+                                    ? "var(--status-ready-bg)"
+                                    : "transparent",
+                                  color: picked
+                                    ? "var(--status-ready-fg)"
+                                    : "var(--text-secondary)",
+                                  border: picked
+                                    ? "1px solid var(--status-ready-border)"
+                                    : "1px solid var(--border-hairline)",
+                                }}
+                              >
+                                <span className="opacity-65">#</span>
+                                <span>{item.tag}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1626,12 +1879,12 @@ export function RecordsTabView({
           </div>
 
           {/* 视角标题行 */}
-          <div className="mb-3 flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2">
+          <div className="mb-3 flex shrink-0 items-center justify-between gap-3">
+            <div className="flex min-w-0 items-baseline gap-2">
               {hasActiveFilter ? (
                 <>
                   <span
-                    className="truncate text-[13px] font-semibold"
+                    className="truncate text-[13px] leading-[18px] font-semibold"
                     style={{ color: "var(--text-primary)" }}
                   >
                     {searchFocusBucket === "draft"
@@ -1642,14 +1895,17 @@ export function RecordsTabView({
                           ? `「${focusedSearchGroup.name}」内命中`
                           : "全部命中"}
                   </span>
-                  <span className="qb-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                  <span
+                    className="qb-mono text-[12px] leading-[18px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
                     {visibleRecords.length}
                   </span>
                   {searchFocusBucket !== null && (
                     <button
                       type="button"
                       onClick={() => setSearchFocusBucket(null)}
-                      className="qb-transition cursor-pointer rounded-full border-0 px-2 py-0.5 text-[11px] font-medium hover:opacity-85"
+                      className="qb-transition cursor-pointer self-center rounded-full border-0 px-2 py-0.5 text-[11px] font-medium hover:opacity-85"
                       style={{
                         backgroundColor: "var(--bg-subtle)",
                         color: "var(--text-secondary)",
@@ -1663,16 +1919,19 @@ export function RecordsTabView({
                 <>
                   <span
                     aria-hidden="true"
-                    className="h-[7px] w-[7px] shrink-0 rounded-full"
+                    className="h-[7px] w-[7px] shrink-0 self-center rounded-full"
                     style={{ backgroundColor: `var(--drawer-${activeGroup.palette}-ac)` }}
                   />
                   <span
-                    className="truncate text-[13px] font-semibold"
+                    className="truncate text-[13px] leading-[18px] font-semibold"
                     style={{ color: "var(--text-primary)" }}
                   >
                     {activeGroup.name}
                   </span>
-                  <span className="qb-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                  <span
+                    className="qb-mono text-[12px] leading-[18px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
                     {visibleRecords.length}
                   </span>
                 </>
@@ -1680,45 +1939,48 @@ export function RecordsTabView({
                 <>
                   <span
                     aria-hidden="true"
-                    className="h-[7px] w-[7px] shrink-0 rounded-full"
+                    className="h-[7px] w-[7px] shrink-0 self-center rounded-full"
                     style={{ backgroundColor: "var(--text-muted)" }}
                   />
                   <span
-                    className="text-[13px] font-semibold"
+                    className="text-[13px] leading-[18px] font-semibold"
                     style={{ color: "var(--text-primary)" }}
                   >
                     未分组
                   </span>
-                  <span className="qb-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                  <span
+                    className="qb-mono text-[12px] leading-[18px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
                     {visibleRecords.length}
-                  </span>
-                  <span className="truncate text-[11.5px]" style={{ color: "var(--text-muted)" }}>
-                    抽屉 · 暂未分组与 14 天自然沉降
                   </span>
                 </>
               ) : (
                 <>
                   <span
                     aria-hidden="true"
-                    className="h-[7px] w-[7px] shrink-0 rounded-full"
+                    className="h-[7px] w-[7px] shrink-0 self-center rounded-full"
                     style={{
                       backgroundColor:
                         unreadDraftCount > 0 ? "var(--accent-beacon)" : "var(--text-muted)",
                     }}
                   />
                   <span
-                    className="text-[13px] font-semibold"
+                    className="text-[13px] leading-[18px] font-semibold"
                     style={{ color: "var(--text-primary)" }}
                   >
                     草稿
                   </span>
-                  <span className="qb-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                  <span
+                    className="qb-mono text-[12px] leading-[18px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
                     {visibleRecords.length}
                   </span>
                   {unreadDraftCount > 0 && (
                     <span
                       data-draft-unread-summary="true"
-                      className="inline-flex items-center rounded-full px-2 py-[1px] text-[11px] font-medium"
+                      className="inline-flex shrink-0 self-center items-center rounded-full px-2 py-[1px] text-[11px] font-medium"
                       style={{
                         backgroundColor: "var(--accent-beacon-bg)",
                         color: "var(--accent-beacon)",
@@ -1727,6 +1989,17 @@ export function RecordsTabView({
                       {unreadDraftCount} 条未浏览
                     </span>
                   )}
+                  <span
+                    aria-hidden="true"
+                    className="h-[10px] w-[1px] shrink-0 self-center"
+                    style={{ backgroundColor: "var(--border-input)" }}
+                  />
+                  <span
+                    className="truncate text-[11.5px] leading-[18px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    14 天未动自然沉降至抽屉
+                  </span>
                 </>
               )}
             </div>
@@ -1749,7 +2022,10 @@ export function RecordsTabView({
 
           {/* 卡片网格或空态 */}
           {visibleRecords.length === 0 ? (
-            <div className="flex min-h-[260px] flex-col items-center justify-center rounded-[10px] px-6 py-10 text-center">
+            <div
+              data-drawer-empty-state="true"
+              className="qb-drawer-empty-state flex flex-1 flex-col items-center justify-center rounded-[10px] px-6 text-center"
+            >
               <div className="text-[13px] font-medium" style={{ color: "var(--text-secondary)" }}>
                 {hasActiveFilter
                   ? "没有匹配的记录"
@@ -2110,6 +2386,7 @@ export function RecordsTabView({
               })()}
             </>
           )}
+          </div>
         </div>
         )}
       </section>
